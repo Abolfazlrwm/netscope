@@ -6,6 +6,7 @@
 
 [![CI](https://github.com/Abolfazlrwm/netscope/actions/workflows/ci.yml/badge.svg)](https://github.com/Abolfazlrwm/netscope/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/Abolfazlrwm/netscope/actions/workflows/codeql.yml/badge.svg)](https://github.com/Abolfazlrwm/netscope/actions/workflows/codeql.yml)
+[![Deploy demo](https://github.com/Abolfazlrwm/netscope/actions/workflows/deploy-demo.yml/badge.svg)](https://github.com/Abolfazlrwm/netscope/actions/workflows/deploy-demo.yml)
 [![PyPI](https://img.shields.io/pypi/v/netscope)](https://pypi.org/project/netscope/)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)](https://github.com/Abolfazlrwm/netscope)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -14,7 +15,7 @@
 <p align="center"><img src="assets/tui-demo.png" alt="netscope TUI dashboard" width="88%"></p>
 [![Tests](https://img.shields.io/badge/tests-1000%20passing-brightgreen)](#development)
 
-> **Try it without installing** — [open a live sample evidence report](https://abolfazlrwm.github.io/netscope/), a real `netscope report --html` artifact generated on a locked-down VM. Half the probes genuinely fail there, and the report keeps them as evidence and scores them honestly — the core rule ("missing" is never "healthy") doing exactly what it promises. Same page links back to the source, so the product and the code are one click apart.
+> **Try it without installing** — [open a live sample evidence report](https://abolfazlrwm.github.io/netscope/), a real `netscope report --html` artifact generated on a locked-down VM. Half the probes genuinely fail there, and the report keeps them as evidence and scores them honestly — the core rule ("missing" is never "healthy") doing exactly what it promises. Same page links back to the source, so the product and the code are one click apart. The same two files are mirrored on [Vercel](https://netscope-three.vercel.app/) — deployed automatically on every push that touches the demo — so the storefront has a second door when the first route is slow.
 
 NetScope doesn't just show you a latency number — it tells you whether the problem is **your Wi-Fi/router**, **your ISP**, or **the destination service**, and shows you the evidence chain behind that claim.
 
@@ -272,7 +273,7 @@ Deep-dive documents live in [`docs/architecture/`](docs/architecture): architect
 
 ```bash
 make install    # editable install + dev tools
-make test       # 1002 tests, fully offline (fake probes, no network needed)
+make test       # 1000 tests, fully offline (fake probes, no network needed)
 make lint       # ruff check + format check
 make typecheck  # mypy on the package
 ```
@@ -282,6 +283,8 @@ The test suite is **fully offline** — every probe is a scripted fake, includin
 ## Roadmap
 
 See [`docs/architecture/future-roadmap.md`](docs/architecture/future-roadmap.md). Done recently: (v0.5) evidence-report export (`netscope report`) and user-facing usage docs; (v0.6) the full multi-screen TUI — dashboard, network, route, evidence, history and services screens under one shell; (v0.7) the saved service list — `netscope service add/list/remove/check`, persisted locally (schema v3), pinned on the TUI services board; (v0.8) route memory — churn verdicts across your stored route history with hop-level diffs; (v0.11) shell-level plumbing — `--version`, shell completions, a generated man page; (v0.12) GeoIP distance — the dependency-free GeoLite2 reader, place/distance in every read path (TASK-023, the roadmap's last route-model promise); (v0.13) jitter — the third vital sign learned per target, weighed in the 0–100 score, cited as diagnosis evidence, shown in the dashboard and the evidence tables; (v0.14) ownership — GeoLite2-ASN through the same reader, organization names on every route hop and in every report (`adr-013`); (v0.15) the drift watch — the recent history window vs. the one before it, vital by vital, catching the slow leak no single check can flag (`adr-014`); (v0.16) the evidence reaches the TUI (`adr-015`) — the shell honors config.toml for enrichment wiring, the dashboard's checks table carries a Where column, the route screen names the network and the country exactly like the CLI, and the network screen answers "where am I, whose road am I on" from the same GeoLite2 sources; (v0.17) the readings travel (`adr-016`) — `netscope report --csv` flattens the evidence tables (persisted geo/asn unfolded onto scalar columns, failures included), `netscope report --prometheus` speaks the textfile-collector dialect so a cron line hands the log to any Prometheus without NetScope ever opening a port, and `netscope history --csv` exports every stored measurement with its round denormalized on.
+
+The storefront era runs on the same energy, at the front door: (v0.18) the live demo site — a real evidence report from a locked-down VM, published to GitHub Pages with the honesty rule as the selling point (`adr-017`); (v0.19) the PyPI door — `pip install netscope` became the supported install via trusted publishing; (v0.20) the night shift — the drift watch learned to raise alarms a scheduler can act on (`adr-018`); (v0.21) the second door — the demo mirrored onto Vercel's edge, deployed automatically with every demo push (`adr-019`).
 
 ## License
 
