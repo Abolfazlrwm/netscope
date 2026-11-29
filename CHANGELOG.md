@@ -6,6 +6,42 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-11-29
+
+The front desk. The storefront got its doors in v0.18–v0.21 and its doctor
+in v0.22; what it never had was a map for the stranger standing in the hall
+wondering where to knock. v0.23 completes the community surface:
+`SUPPORT.md` routes each kind of question to its right door -- with the
+doctor named as the first responder, because most "NetScope is broken"
+reports are the install, not the network -- and the README's new Community
+section points at every standard the repo holds itself to, written down in
+the repo rather than paraphrased somewhere else. Zero product code, zero
+new dependencies -- the fourteenth consecutive release.
+
+### Added
+
+- **`SUPPORT.md`**: the front desk's own map. `netscope doctor` leads it
+  (its verdict answers half the questions any bug report gets asked in
+  follow-up), the docs and ADRs worth reading first are named, a table
+  routes each kind of question to its door -- Discussions · Q&A for
+  setup, Show and tell for what you built on top, the typed issue forms
+  for bugs and features, security reports privately per `adr-018`'s
+  convention -- and the scope line says what the tool does not do: it
+  measures and diagnoses, it does not fix networks, and the complaint
+  about the evening slowdown goes to the ISP, with the tables attached.
+- **The README's Community section**: the front door now shows where the
+  standards live -- help, bugs, contributing, the Code of Conduct,
+  security, citation, the Sponsor button -- every one of them a file in
+  the repo, one click from the README that points at it.
+
+### Fixed
+
+- **The tests badge drifted again**: the doctor's platform-pin tests (the
+  Windows runners' catch, landed after the v0.22 tag was cut) pushed the
+  real count to 1047 while the badge and the Development section still
+  said 1046 -- the same honest number, caught and kept honest within the
+  day.
+
 ## [0.22.0] — 2026-11-29
 
 The doctor. Every diagnostic tool eventually gets asked the same question
