@@ -6,6 +6,48 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.21.0] — 2026-11-29
+
+The second door. TASK-056 put the demo on GitHub Pages and called it the
+storefront's front door (`adr-017`) -- but a front door is a single point
+of presentation failure: one CDN, one route, whatever edge node github.io
+hands a stranger that day. v0.21 mirrors the demo onto Vercel's edge -- the
+same two files, no fork of the content, no second source of truth -- and
+wires the mirror to follow `main` automatically on every push that touches
+`demo/**`. The whole wave is storefront again: zero product code, zero new
+Python dependencies -- the twelfth consecutive release.
+
+### Added
+
+- **`demo/vercel.json`**: the mirror's entire configuration -- `cleanUrls`
+  (so `report.html` also answers at `/report`), `trailingSlash: false`,
+  and three security headers (`nosniff`, `DENY` framing,
+  `strict-origin-when-cross-origin`) on everything. No build command, no
+  framework preset: static files served exactly as committed.
+- **`.github/workflows/deploy-demo.yml`**: the demo follows `main` -- on
+  every push touching `demo/**` (or on demand via `workflow_dispatch`) it
+  deploys the `demo/` directory with the vercel CLI, reading
+  `VERCEL_TOKEN` / `VERCEL_ORG_ID` / `VERCEL_PROJECT_ID` from Actions
+  secrets; a concurrency group collapses a push burst into the newest
+  deploy instead of queueing a train. Token permissions capped at
+  `contents: read`, like every other workflow here (`adr-019`).
+- **ADR-019 and TASK-061**: the decision story and its roadmap row -- one
+  artifact, two doors; Pages stays canonical; the mirror exists so the
+  canonical door is not the only one; the secrets belong to the deployer,
+  not the product.
+
+### Fixed
+
+- The Development section's `make test` line counted the two opt-in
+  crosscheck skips too; the badge already said 1000, and now the section
+  under it says the same. The honest number, everywhere.
+
+### Dependencies
+
+- Three dependabot bumps on the Pages pipeline, merged on sight:
+  `actions/configure-pages` v6, `actions/upload-pages-artifact` v5,
+  `actions/deploy-pages` v5.
+
 ## [0.20.0] — 2026-11-20
 
 The night shift. The roadmap reserved exactly one item after the storefront
