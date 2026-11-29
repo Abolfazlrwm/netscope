@@ -16,6 +16,9 @@ build/
 .vscode/
 .DS_Store
 
+# vercel cli state (the demo mirror's deployer writes it locally, never committed)
+.vercel/
+
 # NetScope's own runtime data (created by the tool, never committed)
 *.db
 *.sqlite
