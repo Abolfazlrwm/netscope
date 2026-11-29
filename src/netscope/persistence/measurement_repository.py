@@ -97,7 +97,7 @@ from datetime import datetime
 from pathlib import Path
 
 from netscope.core.models import ProbeErrorType, ProbeType, RawMeasurement
-from netscope.persistence.schema import create_connection
+from netscope.persistence.schema import create_connection, get_schema_version
 
 DEFAULT_DB_PATH = Path.home() / ".netscope" / "netscope.db"
 
@@ -260,6 +260,25 @@ class MeasurementRepository:
         with self._lock:
             cur = self._conn.execute("SELECT DISTINCT target FROM measurements ORDER BY target ASC")
             return [row[0] for row in cur.fetchall()]
+
+    def schema_version(self) -> int:
+        """The database's recorded schema version (`PRAGMA user_version`),
+        read through `persistence/schema.py`'s canonical reader. The
+        doctor (v0.22) compares it against the code's `SCHEMA_VERSION`
+        to answer "does this file belong to this program?" -- the reader
+        stays here so nothing outside persistence ever touches a
+        connection."""
+        with self._lock:
+            return get_schema_version(self._conn)
+
+    def integrity(self) -> str:
+        """`PRAGMA quick_check` -- the cheap integrity sweep (index and
+        b-tree walk, not the full `integrity_check`), so a doctor run
+        costs milliseconds on any log size. Returns the engine's own
+        word: 'ok' when the file is sound, the problems otherwise."""
+        with self._lock:
+            row = self._conn.execute("PRAGMA quick_check").fetchone()
+            return row[0] if row is not None else "no result"
 
     def close(self) -> None:
         self._conn.close()
