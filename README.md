@@ -13,7 +13,7 @@
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-261230.svg)](https://github.com/astral-sh/ruff)
 
 <p align="center"><img src="assets/tui-demo.png" alt="netscope TUI dashboard" width="88%"></p>
-[![Tests](https://img.shields.io/badge/tests-1000%20passing-brightgreen)](#development)
+[![Tests](https://img.shields.io/badge/tests-1046%20passing-brightgreen)](#development)
 
 > **Try it without installing** — [open a live sample evidence report](https://abolfazlrwm.github.io/netscope/), a real `netscope report --html` artifact generated on a locked-down VM. Half the probes genuinely fail there, and the report keeps them as evidence and scores them honestly — the core rule ("missing" is never "healthy") doing exactly what it promises. Same page links back to the source, so the product and the code are one click apart. The same two files are mirrored on [Vercel](https://netscope-three.vercel.app/) — deployed automatically on every push that touches the demo — so the storefront has a second door when the first route is slow.
 
@@ -62,6 +62,7 @@ make install
 ```bash
 netscope                # diagnose (gateway auto-detected) — the default command
 netscope --version      # confirm what you're running
+netscope doctor         # the tool inspects its own install: config, database, capability, DNS
 netscope tui            # live terminal dashboard
 netscope speed          # download throughput, judged against your usual
 ```
@@ -143,6 +144,7 @@ older rows were omitted — the aggregates always cover the full window.
 | `netscope history [--limit N] [--csv FILE]` | Recent measurement rounds from the local log (CSV export v0.17) |
 | `netscope drift <target> [--days N] [--fail-on-degrading]` | The drift watch: your recent history window vs. the one before it, vital by vital — catches the slow leak no single check can flag (v0.15); `--fail-on-degrading` turns the degrading boundary into an exit code a cron line or CI job acts on (v0.20) |
 | `netscope monitor [--interval S] [--rounds N] [--drift-every N] [--fail-on-drift]` | Continuous rounds with sustained-problem incident detection; `--drift-every` re-asks the drift watch every N rounds and raises per-target alarms on degrading verdicts (v0.20) |
+| `netscope doctor` | Inspect the install itself: config (including silently-ignored keys), database schema + integrity, gateway detection, ICMP capability, one DNS resolution, GeoIP file age — probes the house, never the road; exits 1 only when the install cannot do its job (v0.22) |
 | `netscope speed [--url URL] [--seconds S]` | Download throughput: median Mbps, peak sample, bytes moved (v0.3) |
 | `netscope report [--days N] [--target T] [--out FILE] [--html FILE] [--csv FILE] [--prometheus FILE]` | Export the log as a self-contained evidence report — markdown, a dark HTML page with inline SVG trends (v0.5; HTML v0.10), a flat CSV table (v0.17), or Prometheus text-exposition metrics for the textfile collector (v0.17) |
 | `netscope completions bash\|zsh\|fish` | Print a ready-to-install shell completion script, verbatim (v0.11) |
@@ -273,7 +275,7 @@ Deep-dive documents live in [`docs/architecture/`](docs/architecture): architect
 
 ```bash
 make install    # editable install + dev tools
-make test       # 1000 tests, fully offline (fake probes, no network needed)
+make test       # 1046 tests, fully offline (fake probes, no network needed)
 make lint       # ruff check + format check
 make typecheck  # mypy on the package
 ```
@@ -284,7 +286,7 @@ The test suite is **fully offline** — every probe is a scripted fake, includin
 
 See [`docs/architecture/future-roadmap.md`](docs/architecture/future-roadmap.md). Done recently: (v0.5) evidence-report export (`netscope report`) and user-facing usage docs; (v0.6) the full multi-screen TUI — dashboard, network, route, evidence, history and services screens under one shell; (v0.7) the saved service list — `netscope service add/list/remove/check`, persisted locally (schema v3), pinned on the TUI services board; (v0.8) route memory — churn verdicts across your stored route history with hop-level diffs; (v0.11) shell-level plumbing — `--version`, shell completions, a generated man page; (v0.12) GeoIP distance — the dependency-free GeoLite2 reader, place/distance in every read path (TASK-023, the roadmap's last route-model promise); (v0.13) jitter — the third vital sign learned per target, weighed in the 0–100 score, cited as diagnosis evidence, shown in the dashboard and the evidence tables; (v0.14) ownership — GeoLite2-ASN through the same reader, organization names on every route hop and in every report (`adr-013`); (v0.15) the drift watch — the recent history window vs. the one before it, vital by vital, catching the slow leak no single check can flag (`adr-014`); (v0.16) the evidence reaches the TUI (`adr-015`) — the shell honors config.toml for enrichment wiring, the dashboard's checks table carries a Where column, the route screen names the network and the country exactly like the CLI, and the network screen answers "where am I, whose road am I on" from the same GeoLite2 sources; (v0.17) the readings travel (`adr-016`) — `netscope report --csv` flattens the evidence tables (persisted geo/asn unfolded onto scalar columns, failures included), `netscope report --prometheus` speaks the textfile-collector dialect so a cron line hands the log to any Prometheus without NetScope ever opening a port, and `netscope history --csv` exports every stored measurement with its round denormalized on.
 
-The storefront era runs on the same energy, at the front door: (v0.18) the live demo site — a real evidence report from a locked-down VM, published to GitHub Pages with the honesty rule as the selling point (`adr-017`); (v0.19) the PyPI door — `pip install netscope` became the supported install via trusted publishing; (v0.20) the night shift — the drift watch learned to raise alarms a scheduler can act on (`adr-018`); (v0.21) the second door — the demo mirrored onto Vercel's edge, deployed automatically with every demo push (`adr-019`).
+The storefront era runs on the same energy, at the front door: (v0.18) the live demo site — a real evidence report from a locked-down VM, published to GitHub Pages with the honesty rule as the selling point (`adr-017`); (v0.19) the PyPI door — `pip install netscope` became the supported install via trusted publishing; (v0.20) the night shift — the drift watch learned to raise alarms a scheduler can act on (`adr-018`); (v0.21) the second door — the demo mirrored onto Vercel's edge, deployed automatically with every demo push (`adr-019`); (v0.22) the doctor — the tool inspects its own install, so "is it you or is it me?" has an answer that cites its rows (`adr-020`).
 
 ## License
 

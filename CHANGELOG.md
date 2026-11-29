@@ -6,6 +6,58 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-11-29
+
+The doctor. Every diagnostic tool eventually gets asked the same question
+by its own user -- *is it you, or is it me?* -- and until now NetScope
+could only answer about the network. v0.22 turns the question around:
+`netscope doctor` inspects the install itself -- the config file
+(including the typo'd keys the loader silently ignores), the database's
+schema era and integrity, gateway detection, the process's ICMP
+privilege, one DNS resolution through the wired probe, and the optional
+GeoIP files' age -- so "is it me?" has an answer that cites its rows.
+The doctor probes the house, never the road (`adr-020`): its verdicts
+are about the tool's install, never the network's health, and an
+offline resolver is a warning because being offline is a real state a
+doctor must not punish. The exit code exists for setup scripts: 0
+unless the install cannot do its job, 1 only on a failure a warning
+must never become -- `adr-018`'s convention, pointed at the tool itself.
+Zero new dependencies -- the thirteenth consecutive release.
+
+### Added
+
+- **`netscope doctor [--json]`**: seven checks, one table, one honest
+  word. `environment` (version, Python, platform), `config` (re-reads
+  the file the loader consumed -- unknown keys named as the silently
+  ignored mistakes they are; unparsable TOML fails the run),
+  `database` (schema era vs. the code's own + `PRAGMA quick_check`),
+  `gateway` (what diagnose would probe, config first then the OS,
+  sourced in the detail), `icmp` (raw-socket privilege, without
+  sending a packet; Windows answered directly), `dns` (one real
+  resolution through the wired probe), `geoip` (the optional files,
+  age cited, MaxMind's 30-day rhythm the warn bar). `--json` carries
+  the canonical machine shape (`checks[].name/status/detail`).
+- **Phase M in the roadmap (TASK-062)**: trust work -- every documented
+  graceful degradation gets a surface that names it.
+- **ADR-020**: the decision story -- why the doctor re-reads a file the
+  process already parsed, why "optional and absent" is healthy, why
+  warnings never take the exit code.
+- **The completions and the man page follow the surface**: the three
+  hand-written scripts learn `doctor` (the pin tests enforce it), and
+  `docs/netscope.1` is regenerated from the live parser -- it cannot
+  drift because it *is* the CLI.
+- **`persistence` gains two public readers** (`schema_version()`,
+  `integrity()`): nothing outside persistence ever touches a
+  connection, the doctor included.
+
+### Fixed
+
+- The tests badge still said **1000** -- the number it was set to when
+  v0.19 made it count passes, not skips; v0.20's thirteen alarm tests
+  pushed the real count to 1013 and the badge never heard about it. The
+  doctor's 33 make it **1046**, and the badge and the Development
+  section now say so -- the honest number, kept honest.
+
 ## [0.21.0] — 2026-11-29
 
 The second door. TASK-056 put the demo on GitHub Pages and called it the

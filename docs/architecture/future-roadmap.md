@@ -165,3 +165,16 @@ The door opened in v0.19: `pip install netscope` is the supported install
 (`adr-017`'s honest gap, closed). In v0.21 the demo gained a second door
 (`adr-019`): same bytes, mirrored onto the edge, so the storefront's first
 impression never depends on a single route.
+
+---
+
+## Phase M — Trust (added post-release, 2026-11)
+
+Work that makes the tool trustworthy on the machine it lands on: every
+documented graceful degradation gets a surface that names it, so the sum of
+the honest absences is legible. One product feature, still zero new
+dependencies.
+
+| TASK | Title | Goal | Scope | Shipped in |
+|---|---|---|---|---|
+| TASK-062 | The doctor | `netscope doctor` inspects the install itself — config (including silently-ignored keys), database schema era + integrity, gateway detection, ICMP capability, one DNS resolution through the wired probe, GeoIP file age — probes the house, never the road, exits 1 only when the install cannot do its job | `app/doctor.py` (new), `ui/cli.py`, the three completion scripts, the regenerated man page, `persistence/` schema + integrity readers | v0.22 |
