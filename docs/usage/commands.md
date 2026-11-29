@@ -183,6 +183,38 @@ An exit code is a fact a CI job, a systemd timer or a 30-year-old cron line
 speaks natively — and every one of them can notify better than NetScope
 could.
 
+## `netscope doctor` (v0.22)
+
+Inspect the install itself: is NetScope able to do its job on this machine,
+and if not, which part can't? The doctor probes the house, never the road —
+its verdicts are about the tool, never the network's health (an offline
+resolver is a warning, because being offline is not brokenness).
+
+The seven checks:
+
+| Check | What it asks | Warns when | Fails when |
+|---|---|---|---|
+| `environment` | netscope version, Python, platform | — | — |
+| `config` | re-reads `config.toml` the loader consumed | keys the loader silently ignores (a typo'd key does nothing) | the file is not valid TOML |
+| `database` | schema era + `PRAGMA quick_check` | no repository wired (in-memory session) | schema era foreign to this code, or a file that will not open |
+| `gateway` | what `diagnose` would probe (config first, then the OS) | no gateway found — the honest absence state | — |
+| `icmp` | can this process take the privileged path? | raw sockets unavailable — the documented UDP fallback | — |
+| `dns` | one real resolution through the wired probe | resolution fails (offline is a real state) | — |
+| `geoip` | the optional GeoLite2/ipasn files, age cited | age past MaxMind's 30-day refresh rhythm | — |
+
+"Optional and absent" is the healthy state for the enrichment files — named
+as off, never fabricated as present. The exit code is the contract: `0`
+unless the install cannot do its job, `1` on a failure a warning must never
+become, so a setup script can act on real breakage:
+
+```bash
+$ netscope doctor
+$ netscope doctor --json | jq '.overall'
+```
+
+Warnings are advice; each row names exactly what is off. For the network
+itself, run `netscope diagnose`.
+
 ## `netscope report`
 
 Export a self-contained **evidence report** built from the persisted
