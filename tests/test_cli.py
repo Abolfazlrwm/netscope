@@ -42,6 +42,7 @@ from netscope.ui.cli import (
     build_arg_parser,
     run_check_command,
     run_diagnose_command,
+    run_doctor_command,
     run_drift_command,
     run_history_command,
     run_monitor_command,
@@ -1518,3 +1519,113 @@ def test_monitor_command_without_the_watch_prints_no_alarm(capsys):
     captured = " ".join(capsys.readouterr().out.split())
     assert "drift alarm" not in captured
     assert "drift watch" not in captured
+
+
+# ---------------------------------------------------------------------------
+# the doctor (v0.22) -- the command that inspects the install before the
+# network is blamed. The inspection lives in app/doctor.py (every
+# ambient dependency injected there); this layer only renders it, so
+# the tests below drive run_doctor_command with the same injected
+# dependencies and a pinned clock -- no network, no real ~/.netscope.
+# ---------------------------------------------------------------------------
+
+_DOCTOR_NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
+
+
+def _run_doctor_command(container, config=None, tmp_path=None, *, json_output=False, **overrides):
+    kwargs = {
+        "config_path": tmp_path / "config.toml",
+        "home_dir": tmp_path / "home",
+        "gateway_lookup": lambda: "192.168.1.1",
+        "raw_icmp_test": lambda: True,
+        "now": _DOCTOR_NOW,
+    }
+    kwargs.update(overrides)
+    return run_doctor_command(container, config or NetScopeConfig(), json_output=json_output, **kwargs)
+
+
+def test_parser_accepts_doctor_with_json_flag():
+    args = build_arg_parser().parse_args(["doctor", "--json"])
+    assert args.command == "doctor"
+    assert args.json is True
+
+
+def test_doctor_command_renders_the_table_and_the_overall_word(capsys, tmp_path):
+    repo = MeasurementRepository.open(":memory:")
+    container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=repo)
+    try:
+        exit_code = _run_doctor_command(container, tmp_path=tmp_path)
+    finally:
+        repo.close()
+
+    assert exit_code == 0
+    captured = " ".join(capsys.readouterr().out.split())
+    assert "Doctor: NetScope's own house" in captured
+    assert "Overall: healthy" in captured
+    assert "environment" in captured and "database" in captured
+    assert "the doctor inspects the install, never the network" in captured
+
+
+def test_doctor_command_exit_one_when_the_install_cannot_do_its_job(capsys, tmp_path):
+    """A config file that stopped being TOML is the doctor's headline
+    failure: exit 1, the failing row named, the summary loud."""
+    (tmp_path / "config.toml").write_text("this is [ not toml")
+    container = Container(probe_registry=ProbeRegistry(probes={}))
+    exit_code = _run_doctor_command(container, tmp_path=tmp_path)
+
+    assert exit_code == 1
+    captured = " ".join(capsys.readouterr().out.split())
+    assert "config" in captured and "not valid TOML" in captured
+    assert "Overall: failures" in captured
+    assert "doctor: exiting 1" in captured
+
+
+def test_doctor_command_json_carries_the_canonical_shape(capsys, tmp_path):
+    repo = MeasurementRepository.open(":memory:")
+    container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=repo)
+    try:
+        exit_code = _run_doctor_command(container, tmp_path=tmp_path, json_output=True)
+    finally:
+        repo.close()
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["tool"] == "netscope"
+    assert payload["report"] == "doctor"
+    assert payload["version"] and payload["python"] and payload["platform"]
+    assert payload["overall"] == "healthy"
+    assert [check["name"] for check in payload["checks"]] == [
+        "environment",
+        "config",
+        "database",
+        "gateway",
+        "icmp",
+        "dns",
+        "geoip",
+    ]
+    assert all(set(check) == {"name", "status", "detail"} for check in payload["checks"])
+
+
+def test_doctor_command_json_exits_one_on_failures(capsys, tmp_path):
+    (tmp_path / "config.toml").write_text("not [ toml")
+    container = Container(probe_registry=ProbeRegistry(probes={}))
+    exit_code = _run_doctor_command(container, tmp_path=tmp_path, json_output=True)
+
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["overall"] == "failures"
+    assert any(check["status"] == "fail" for check in payload["checks"])
+
+
+def test_doctor_command_does_not_reimplement_the_inspection():
+    """Static guard: the capability question (raw sockets, the OS
+    gateway, TOML parsing, PRAGMA reads) lives in app/doctor.py -- the
+    command layer only renders its report."""
+    import inspect
+
+    source = inspect.getsource(run_doctor_command)
+    assert "run_doctor(" in source
+    assert "SOCK_RAW" not in source
+    assert "socket." not in source
+    assert "tomllib" not in source
+    assert "PRAGMA" not in source

@@ -93,6 +93,17 @@ output machine\-readable JSON instead of styled text
 .TP
 .B \-\-fail\-on\-degrading
 exit 1 when the overall verdict is degrading, so a cron line or CI job can raise the alarm (default: exit 0 whatever the verdict)
+.SS doctor
+inspect NetScope's own house: config, database, gateway detection, ICMP capability, DNS, GeoIP files
+.P
+\fBnetscope doctor\fR [\-v] [\-\-json]
+.P
+.TP
+.B \-\-verbose, \-v
+enable verbose (INFO\-level) logging
+.TP
+.B \-\-json
+output machine\-readable JSON instead of styled text
 .SS monitor
 run continuous measurement rounds with incident detection (Ctrl+C to stop)
 .P

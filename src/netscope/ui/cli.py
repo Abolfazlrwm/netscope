@@ -34,6 +34,12 @@ COMMANDS (v0.2)
     windows compared vital by vital (latency, loss, jitter, throughput)
     -- the slow leak no single check can flag, because the baseline it
     is judged against rots with the line it watches.
+- `netscope doctor [--json]` (v0.22)
+    The doctor: inspects the install itself -- config file, database
+    schema and integrity, gateway detection, ICMP capability, one DNS
+    resolution through the wired probe, the optional GeoIP files' age
+    -- and exits 1 only when the install cannot do its job. The doctor
+    probes the house, never the road.
 - `netscope monitor [--interval S] [--rounds N] [--gateway ...]`
     Continuous rounds with evidence-based incident detection: an
     incident only OPENS after a diagnosis is sustained for 3+ rounds
@@ -65,6 +71,7 @@ from rich.table import Table
 
 from netscope.app.config import NetScopeConfig, load_config
 from netscope.app.container import Container, build_container, configure_logging
+from netscope.app.doctor import run_doctor
 from netscope.app.gateway import AUTO_SENTINEL, resolve_gateway
 from netscope.app.monitoring import DriftAlarmKind, DriftAlarmSession, MonitorSession, TransitionType
 from netscope.app.reports import (
@@ -224,6 +231,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit 1 when the overall verdict is degrading, so a cron line or CI job can raise the alarm (default: exit 0 whatever the verdict)",
     )
+
+    doctor = subparsers.add_parser(
+        "doctor",
+        help="inspect NetScope's own house: config, database, gateway detection, ICMP capability, DNS, GeoIP files",
+        parents=[global_options],
+    )
+    doctor.add_argument("--json", action="store_true", help="output machine-readable JSON instead of styled text")
 
     monitor = subparsers.add_parser(
         "monitor",
@@ -878,6 +892,100 @@ def run_drift_command(container: Container, target: str, *, days: int = 7, json_
 
 
 # ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
+
+
+# ok/warn/fail for the check rows; healthy/warnings/failures for the
+# overall line -- one map, because the words never collide.
+_DOCTOR_STATUS_STYLES = {
+    "ok": "green",
+    "warn": "yellow",
+    "fail": "bold red",
+    "healthy": "green",
+    "warnings": "yellow",
+    "failures": "bold red",
+}
+
+
+def run_doctor_command(
+    container: Container,
+    config: NetScopeConfig,
+    *,
+    json_output: bool = False,
+    config_path=None,
+    home_dir=None,
+    gateway_lookup=None,
+    raw_icmp_test=None,
+    now=None,
+) -> int:
+    """Runs the `doctor` command: the app layer's run_doctor use case
+    (the inspection lives there, never here), then presentation.
+
+    Exit code: `0` unless the install cannot do its job -- a config
+    file that does not parse, a database at a schema era this program
+    does not own, a log it cannot open. Warnings (advice about the
+    house: optional databases missing or stale, no gateway detected,
+    the unprivileged ICMP fallback, an offline-looking resolver) never
+    take the exit code: `netscope doctor || ...` in a setup script
+    means broken, never could-be-nicer.
+
+    The injection parameters pass straight through to the use case, so
+    tests drive this command with a fake gateway, a fake socket
+    privilege, a temporary home and a pinned clock -- the same
+    date-immunity the drift suite set in v0.15."""
+    report = run_doctor(
+        container,
+        config,
+        config_path=config_path,
+        home_dir=home_dir,
+        gateway_lookup=gateway_lookup,
+        raw_icmp_test=raw_icmp_test,
+        now=now,
+    )
+
+    if json_output:
+        payload = {
+            "tool": "netscope",
+            "report": "doctor",
+            "version": report.version,
+            "python": report.python_version,
+            "platform": report.platform_name,
+            "config_path": report.config_path,
+            "overall": report.overall,
+            "checks": [{"name": check.name, "status": check.status, "detail": check.detail} for check in report.checks],
+        }
+        console().print_json(json.dumps(payload))
+        return 1 if report.has_failures else 0
+
+    c = console()
+    c.print()
+    c.print(
+        f"[bold]Doctor: NetScope's own house[/bold]  [dim]netscope {report.version} · Python {report.python_version} · {report.platform_name}[/dim]"
+    )
+    table = Table(title=None, show_header=True, header_style="bold cyan", expand=True)
+    table.add_column("Check", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Detail")
+    for check in report.checks:
+        style = _DOCTOR_STATUS_STYLES[check.status]
+        table.add_row(check.name, f"[{style}]{check.status}[/]", check.detail)
+    c.print(table)
+
+    overall_style = _DOCTOR_STATUS_STYLES[report.overall]
+    c.print(f"Overall: [{overall_style}]{report.overall}[/]")
+    if report.has_failures:
+        c.print("[bold red]doctor: exiting 1 — the install cannot do its job; fix the failing rows above[/bold red]")
+        c.print()
+        return 1
+    if report.has_warnings:
+        c.print("  [dim]warnings are advice, not failures -- the exit code stays 0; each row names exactly what is off[/dim]")
+    c.print("  [dim]the doctor inspects the install, never the network -- for the network, run netscope diagnose[/dim]")
+    c.print()
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # report
 # ---------------------------------------------------------------------------
 
@@ -1220,6 +1328,8 @@ def main() -> None:
         exit_code = run_history_command(container, limit=args.limit, json_output=args.json, csv_out=args.csv)
     elif command == "drift":
         exit_code = run_drift_command(container, args.target, days=args.days, json_output=args.json, fail_on_degrading=args.fail_on_degrading)
+    elif command == "doctor":
+        exit_code = run_doctor_command(container, config, json_output=args.json)
     elif command == "report":
         exit_code = run_report_command(
             container,
