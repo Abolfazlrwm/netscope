@@ -159,6 +159,9 @@ decision story. Zero product code, zero new dependencies.
 | TASK-058 | Security scanning | CodeQL static analysis on push, PR and a weekly schedule, beside ruff and mypy | `.github/workflows/codeql.yml` (new) | v0.18 |
 | TASK-059 | Citation & issue forms | CFF citation metadata the Cite button reads; typed YAML issue forms that ask for evidence | `CITATION.cff` (new), `.github/ISSUE_TEMPLATE/*` | v0.18 |
 | TASK-060 | The PyPI door | Trusted publishing: a version tag builds the sdist + wheel and lands on PyPI — GitHub's OIDC token, zero secrets in the repo, gated by `HAVE_PYPI_PUBLISHER` until pypi.org says yes | `.github/workflows/publish.yml` (new), the `pypi` environment | v0.19 |
+| TASK-061 | The second door | Mirror the demo onto Vercel's edge — the same two files, auto-deployed on every push that touches `demo/**`, three security headers via `vercel.json`, tokens only in Actions secrets, Pages stays canonical | `demo/vercel.json`, `.github/workflows/deploy-demo.yml` (new) | v0.21 |
 
 The door opened in v0.19: `pip install netscope` is the supported install
-(`adr-017`'s honest gap, closed).
+(`adr-017`'s honest gap, closed). In v0.21 the demo gained a second door
+(`adr-019`): same bytes, mirrored onto the edge, so the storefront's first
+impression never depends on a single route.
