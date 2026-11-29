@@ -1538,6 +1538,7 @@ def _run_doctor_command(container, config=None, tmp_path=None, *, json_output=Fa
         "home_dir": tmp_path / "home",
         "gateway_lookup": lambda: "192.168.1.1",
         "raw_icmp_test": lambda: True,
+        "platform_name": "Linux",
         "now": _DOCTOR_NOW,
     }
     kwargs.update(overrides)

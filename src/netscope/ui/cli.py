@@ -917,6 +917,7 @@ def run_doctor_command(
     home_dir=None,
     gateway_lookup=None,
     raw_icmp_test=None,
+    platform_name=None,
     now=None,
 ) -> int:
     """Runs the `doctor` command: the app layer's run_doctor use case
@@ -932,8 +933,8 @@ def run_doctor_command(
 
     The injection parameters pass straight through to the use case, so
     tests drive this command with a fake gateway, a fake socket
-    privilege, a temporary home and a pinned clock -- the same
-    date-immunity the drift suite set in v0.15."""
+    privilege, a pinned platform, a temporary home and a pinned clock
+    -- the same date-immunity the drift suite set in v0.15."""
     report = run_doctor(
         container,
         config,
@@ -941,6 +942,7 @@ def run_doctor_command(
         home_dir=home_dir,
         gateway_lookup=gateway_lookup,
         raw_icmp_test=raw_icmp_test,
+        platform_name=platform_name,
         now=now,
     )
 
