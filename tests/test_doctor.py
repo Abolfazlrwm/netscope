@@ -65,13 +65,14 @@ def _run_doctor(
     config_content: str | None = None,
     gateway: str | None = "192.168.1.1",
     raw_icmp: bool = True,
+    platform: str = "Linux",
     probes: dict | None = None,
     home_dir: Path | None = None,
     now: datetime | None = None,
 ) -> DoctorReport:
     """The doctor with every ambient dependency injected: no config
     file, a temporary home, a deterministic gateway, a deterministic
-    socket privilege, a pinned clock."""
+    socket privilege, a pinned platform, a pinned clock."""
     config = config if config is not None else NetScopeConfig()
     config_path = tmp_path / "config.toml"
     if config_content is not None:
@@ -83,6 +84,7 @@ def _run_doctor(
         home_dir=home_dir if home_dir is not None else tmp_path / "home",
         gateway_lookup=lambda: gateway,
         raw_icmp_test=lambda: raw_icmp,
+        platform_name=platform,
         now=now if now is not None else _NOW,
     )
 
@@ -236,6 +238,27 @@ def test_raw_socket_denial_warns_with_the_upgrade_path(tmp_path):
     assert "unprivileged UDP fallback" in check.detail
     assert "setcap" in check.detail
     assert report.overall == "warnings"
+
+
+def test_windows_installs_answer_without_asking_the_socket(tmp_path):
+    """The platform is an argument like the clock: pinned to Windows,
+    the OS-helper wording answers and the injected socket test is never
+    consulted -- the branch the Windows CI runners caught reading live."""
+    asked: list[bool] = []
+    report = run_doctor(
+        _container(),
+        NetScopeConfig(),
+        config_path=tmp_path / "config.toml",
+        home_dir=tmp_path / "home",
+        gateway_lookup=lambda: "192.168.1.1",
+        raw_icmp_test=lambda: (asked.append(True), False)[1],
+        platform_name="Windows",
+        now=_NOW,
+    )
+    assert asked == []  # the injected test never ran, because it was never asked
+    check = _check(report, "icmp")
+    assert check.status == "ok"
+    assert "Windows" in check.detail and "OS helper" in check.detail
 
 
 # ---------------------------------------------------------------------------

@@ -57,6 +57,14 @@ Zero new dependencies -- the thirteenth consecutive release.
   pushed the real count to 1013 and the badge never heard about it. The
   doctor's 33 make it **1046**, and the badge and the Development
   section now say so -- the honest number, kept honest.
+- **The Windows CI runners caught the doctor's one remaining ambient
+  dependency: the platform itself was read instead of injected** --
+  `adr-020`'s own contract, violated by its first draft. Fixed minutes
+  after the tag: `platform_name` is an argument like the clock and the
+  gateway, the Windows branch of the icmp check keys on it, and the
+  Windows wording has its own test that pins the platform and proves
+  the socket question is never asked. The product's answers were
+  already right on both platforms; the tests were not platform-neutral.
 
 ## [0.21.0] — 2026-11-29
 

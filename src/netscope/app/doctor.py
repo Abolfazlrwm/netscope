@@ -233,13 +233,15 @@ def _gateway_check(config: NetScopeConfig, gateway_lookup: Callable[[], str | No
     return DoctorCheck("gateway", _STATUS_OK, f"{gateway} ({source}) -- diagnose will probe it first")
 
 
-def _icmp_check(raw_icmp_test: Callable[[], bool]) -> DoctorCheck:
+def _icmp_check(platform_name: str, raw_icmp_test: Callable[[], bool]) -> DoctorCheck:
     """Can this process take the privileged ICMP path? On Windows the
     OS helper answers without special rights, so there is nothing to
     ask; elsewhere the raw-socket test is the whole question, and a
     'no' is the documented, gracefully-handled state -- unprivileged
-    UDP fallback -- that a sudo or setcap line upgrades."""
-    if _platform.system() == "Windows":
+    UDP fallback -- that a sudo or setcap line upgrades. The platform
+    is an argument, not ambient state (the Windows runners caught the
+    first draft reading it live -- the tests pin it like the clock)."""
+    if platform_name == "Windows":
         return DoctorCheck("icmp", _STATUS_OK, "Windows -- ICMP runs through the OS helper, no special permission required")
     if raw_icmp_test():
         return DoctorCheck("icmp", _STATUS_OK, "raw sockets available -- the privileged ICMP path")
@@ -323,6 +325,7 @@ def run_doctor(
     home_dir: Path | None = None,
     gateway_lookup: Callable[[], str | None] | None = None,
     raw_icmp_test: Callable[[], bool] | None = None,
+    platform_name: str | None = None,
     now: datetime | None = None,
 ) -> DoctorReport:
     """Inspect the install: config file, measurement database, gateway
@@ -332,10 +335,12 @@ def run_doctor(
     Injection points (all with production defaults) exist so the
     doctor's every verdict is testable offline and date-immune -- the
     same lesson the drift suite taught in v0.15: the clock, the OS
-    gateway, the socket privilege and the config location are
-    arguments, not ambient state. `now` pins the age math for the
-    GeoIP files; `gateway_lookup` replaces the OS detector; `raw_icmp_test`
-    replaces the socket privilege probe; `home_dir` and `config_path`
+    gateway, the socket privilege, the platform, the config location
+    and the home directory are arguments, not ambient state. `now`
+    pins the age math for the GeoIP files; `gateway_lookup` replaces
+    the OS detector; `raw_icmp_test` replaces the socket privilege
+    probe; `platform_name` replaces the OS answer (the Windows branch
+    of the icmp check keys on it); `home_dir` and `config_path`
     relocate what the doctor reads.
     """
     now = now if now is not None else utcnow()
@@ -343,6 +348,7 @@ def run_doctor(
     config_file = config_path if config_path is not None else DEFAULT_CONFIG_PATH
     gateway_lookup = gateway_lookup if gateway_lookup is not None else (lambda: resolve_gateway(AUTO_SENTINEL, config))
     raw_icmp_test = raw_icmp_test if raw_icmp_test is not None else _default_raw_icmp_test
+    platform_name = platform_name if platform_name is not None else _platform.system()
 
     try:
         ns_version = _package_version("netscope")
@@ -358,7 +364,7 @@ def run_doctor(
         _config_check(config_file),
         _database_check(container),
         _gateway_check(config, gateway_lookup),
-        _icmp_check(raw_icmp_test),
+        _icmp_check(platform_name, raw_icmp_test),
         _dns_check(container, config),
         _geoip_check(config, home, now),
     )
