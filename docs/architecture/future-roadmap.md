@@ -160,11 +160,14 @@ decision story. Zero product code, zero new dependencies.
 | TASK-059 | Citation & issue forms | CFF citation metadata the Cite button reads; typed YAML issue forms that ask for evidence | `CITATION.cff` (new), `.github/ISSUE_TEMPLATE/*` | v0.18 |
 | TASK-060 | The PyPI door | Trusted publishing: a version tag builds the sdist + wheel and lands on PyPI — GitHub's OIDC token, zero secrets in the repo, gated by `HAVE_PYPI_PUBLISHER` until pypi.org says yes | `.github/workflows/publish.yml` (new), the `pypi` environment | v0.19 |
 | TASK-061 | The second door | Mirror the demo onto Vercel's edge — the same two files, auto-deployed on every push that touches `demo/**`, three security headers via `vercel.json`, tokens only in Actions secrets, Pages stays canonical | `demo/vercel.json`, `.github/workflows/deploy-demo.yml` (new) | v0.21 |
+| TASK-063 | The front desk | `SUPPORT.md` routes each kind of question to its right door — with `netscope doctor` named as the first responder — and the README's Community section points at every standard the repo holds itself to (CoC in v0.22, the rest of the map in v0.23); the tests badge restored to the honest count (1047) | `SUPPORT.md` (new), `README.md` | v0.22–v0.23 |
 
 The door opened in v0.19: `pip install netscope` is the supported install
 (`adr-017`'s honest gap, closed). In v0.21 the demo gained a second door
 (`adr-019`): same bytes, mirrored onto the edge, so the storefront's first
-impression never depends on a single route.
+impression never depends on a single route. In v0.23 the front desk opened
+(TASK-063): the community standards complete — every one of them a file in
+the repo — and a README section that shows a stranger where they all live.
 
 ---
 
