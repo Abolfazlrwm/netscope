@@ -2,10 +2,14 @@
 
 ## Supported versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| < 0.2   | :x:                |
+NetScope is currently in the 0.x beta series. Security fixes are provided
+for the latest release line only; upgrade to the latest published version
+before reporting an issue.
+
+| Version | Supported |
+| ------- | --------- |
+| Latest 0.x release line | :white_check_mark: |
+| Older releases | :x: |
 
 ## Reporting a vulnerability
 
