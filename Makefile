@@ -13,11 +13,11 @@ test-cov:
 
 lint:
 	ruff check src tests scripts
-	ruff format --check src tests
+	ruff format --check src tests scripts
 
 format:
 	ruff check --fix src tests scripts
-	ruff format src tests
+	ruff format src tests scripts
 
 typecheck:
 	mypy
