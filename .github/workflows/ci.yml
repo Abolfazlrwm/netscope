@@ -39,7 +39,7 @@ jobs:
       - name: Lint (ruff)
         run: |
           ruff check src tests scripts
-          ruff format --check src tests
+          ruff format --check src tests scripts
 
       - name: Run tests
         run: pytest --cov=netscope --cov-report=term-missing
