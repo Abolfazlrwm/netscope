@@ -173,6 +173,26 @@ write Prometheus text exposition metrics (textfile\-collector format) to FILE (U
 .TP
 .B \-\-json
 output machine\-readable JSON instead of markdown
+.SS prune
+delete stored measurements and route snapshots older than N days (learned baselines and saved services are kept)
+.P
+\fBnetscope prune\fR [\-v] [\-\-older\-than \fIDAYS\fR] [\-\-dry\-run] [\-\-vacuum] [\-\-json]
+.P
+.TP
+.B \-\-verbose, \-v
+enable verbose (INFO\-level) logging
+.TP
+.B \-\-older\-than \fIDAYS\fR
+delete history older than this many days (required: nothing is ever pruned by default)
+.TP
+.B \-\-dry\-run
+only count what would be deleted; change nothing
+.TP
+.B \-\-vacuum
+afterwards, rebuild the database file so the freed space returns to the disk
+.TP
+.B \-\-json
+output machine\-readable JSON instead of styled text
 .SS service
 manage the saved service list (persisted locally; shared by the CLI and the TUI services board)
 .P

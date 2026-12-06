@@ -87,6 +87,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from netscope.app.concurrency import Task, run_independent
 from netscope.app.config import NetScopeConfig
 from netscope.app.container import Container
 from netscope.core.asn import asn_extra
@@ -110,6 +111,7 @@ from netscope.core.models import (
 from netscope.core.ports import Probe
 from netscope.core.routing import RouteChurnResult, analyze_route_churn
 from netscope.core.scoring import score_measurements
+from netscope.core.targets import host_of
 
 
 def enrich_with_geo(measurements: list[RawMeasurement], container: Container) -> None:
@@ -244,8 +246,29 @@ def run_service_checks(service: Service, container: Container) -> list[RawMeasur
     that comes back with partial loss gets its confirmation sweeps and
     reports the merged window, so a saved service's check never reads a
     one-off stray drop as a property of the link.
+
+    Per-probe targets (v0.24): ICMP and DNS address a host, so they get
+    the bare host even when the service names a port or a URL
+    (`example.com:8443` pings `example.com`); TCP, TLS and HTTP get the
+    target as written, so a named port reaches the probes that use one.
     """
-    return [run_with_loss_confirmation(container.probe_registry.get(probe_type), service.host) for probe_type in service.enabled_checks]
+    tasks: list[Task[RawMeasurement]] = [
+        _loss_confirmed_task(container.probe_registry.get(probe_type), _target_for(probe_type, service.host)) for probe_type in service.enabled_checks
+    ]
+    return run_independent(container.round_concurrency, tasks)
+
+
+def _loss_confirmed_task(probe: Probe, target: str) -> Task[RawMeasurement]:
+    """One check as a deferred task, its probe and target bound now."""
+    return lambda: run_with_loss_confirmation(probe, target)
+
+
+def _target_for(probe_type: ProbeType, host: str) -> str:
+    """The target string `probe_type` is handed for a service on `host`
+    (see run_service_checks' docstring)."""
+    if probe_type in (ProbeType.ICMP, ProbeType.DNS):
+        return host_of(host)
+    return host
 
 
 def diagnose_service(
@@ -470,10 +493,23 @@ def run_measurement_round(
     gateway = gateway if gateway is not None else config.gateway
     registry = container.probe_registry
 
-    local_gateway = run_with_loss_confirmation(registry.get(ProbeType.ICMP), gateway) if gateway else None
-    public_dns = run_with_loss_confirmation(registry.get(ProbeType.ICMP), config.public_dns_target)
-    dns_lookup = registry.get(ProbeType.DNS).run(config.dns_lookup_domain)
-    public_cdn = registry.get(ProbeType.HTTP).run(config.public_cdn_url)
+    icmp = registry.get(ProbeType.ICMP)
+    dns = registry.get(ProbeType.DNS)
+    http = registry.get(ProbeType.HTTP)
+
+    def probe_gateway() -> RawMeasurement | None:
+        return run_with_loss_confirmation(icmp, gateway) if gateway else None
+
+    # The four probes are independent: with the production wiring they run
+    # side by side, so the round lasts as long as its slowest probe
+    # (app/concurrency.py); results come back in this order either way.
+    tasks: list[Task[RawMeasurement | None]] = [
+        probe_gateway,
+        lambda: run_with_loss_confirmation(icmp, config.public_dns_target),
+        lambda: dns.run(config.dns_lookup_domain),
+        lambda: http.run(config.public_cdn_url),
+    ]
+    local_gateway, public_dns, dns_lookup, public_cdn = run_independent(container.round_concurrency, tasks)
 
     measurements = [m for m in (local_gateway, public_dns, dns_lookup, public_cdn) if m is not None]
 
@@ -494,8 +530,49 @@ def run_measurement_round(
 
     observe_measurements(baseline, measurements)
     if container.baseline_repository is not None:
-        container.baseline_repository.save(baseline)
+        # Persist only what THIS round learned, merged into whatever is
+        # stored now -- never the whole in-memory copy, which would wipe
+        # out everything other NetScope processes learned since this one
+        # loaded its baseline (BaselineRepository.merge, v0.24).
+        learned = UserBaseline()
+        observe_measurements(learned, measurements)
+        container.baseline_repository.merge(learned)
 
+    return measurements, experience, diagnosis
+
+
+def record_measurements(container: Container, measurements: list[RawMeasurement]) -> int:
+    """Append `measurements` to the local measurement log when one is
+    wired; return how many were recorded (0 without a log -- measuring
+    without persisting is an honest, documented degradation).
+
+    The one place a caller logs what a round or a check measured (v0.24):
+    `diagnose`, `check`, `service check` and `monitor` each used to carry
+    their own copy of this loop, and the TUI dashboard had none -- its
+    rounds were learned into the persisted baseline but never logged, so
+    the baseline was shaped by evidence `history`, `report` and `drift`
+    could not see."""
+    repository = container.measurement_repository
+    if repository is None:
+        return 0
+    for measurement in measurements:
+        repository.save(measurement)
+    return len(measurements)
+
+
+def run_and_record_round(
+    container: Container,
+    config: NetScopeConfig,
+    gateway: str | None = None,
+    baseline: UserBaseline | None = None,
+) -> tuple[list[RawMeasurement], ExperienceEvent, Diagnosis | None]:
+    """`run_measurement_round`, then `record_measurements` -- one full
+    round as an interactive caller (the TUI dashboard) performs it, so
+    the log holds every round the baseline learned from. The round
+    itself stays persistence-free for measurements (its contract); this
+    wrapper is the caller-side half, packaged once."""
+    measurements, experience, diagnosis = run_measurement_round(container, config, gateway=gateway, baseline=baseline)
+    record_measurements(container, measurements)
     return measurements, experience, diagnosis
 
 
@@ -847,7 +924,10 @@ def run_speed_test(
             )
         baseline.observe_throughput(resolved_url, float(mbps))
         if container.baseline_repository is not None:
-            container.baseline_repository.save(baseline)
+            # Merge this one run in; never overwrite concurrent learning (v0.24).
+            learned = UserBaseline()
+            learned.observe_throughput(resolved_url, float(mbps))
+            container.baseline_repository.merge(learned)
     return measurement
 
 
@@ -879,20 +959,34 @@ def _group_rounds(
     *,
     max_gap_seconds: int,
 ) -> list[HistoryRound]:
-    """Group a flat measurement list into rounds, oldest first: two
-    consecutive measurements belong to the same round while their
-    timestamps are at most `max_gap_seconds` apart. Shared by
+    """Group a flat measurement list into rounds, oldest first. Shared by
     `recent_rounds` and the evidence report -- one round definition,
-    everywhere."""
+    everywhere.
+
+    A measurement starts a new round when it comes more than
+    `max_gap_seconds` after the current round's first measurement, OR
+    when the current round already holds a measurement of the same
+    (probe type, target) -- a round measures each of its targets once
+    (loss confirmation folds its sweeps into one measurement), so a
+    repeat can only be the next round (v0.24). With the time rule alone,
+    `netscope monitor` at its default 30-second interval stored rounds
+    ~40 s apart, inside the 120-second window, and `history` and the
+    report merged consecutive monitor rounds into one -- scoring the
+    merged set as if it were a single round.
+    """
     ascending = sorted(measurements, key=lambda m: m.timestamp)
     rounds: list[HistoryRound] = []
     current: HistoryRound | None = None
+    seen: set[tuple[ProbeType, str]] = set()
     gap = timedelta(seconds=max_gap_seconds)
     for m in ascending:
-        if current is None or (m.timestamp - current.timestamp) > gap:
+        key = (m.probe_type, m.target)
+        if current is None or (m.timestamp - current.timestamp) > gap or key in seen:
             current = HistoryRound(timestamp=m.timestamp)
             rounds.append(current)
+            seen = set()
         current.measurements.append(m)
+        seen.add(key)
     return rounds
 
 
@@ -986,6 +1080,82 @@ def run_drift_analysis(
         limit=None,
     )
     return analyze_drift(pool, target=target, now=end, recent_days=recent_days)
+
+
+# ---------------------------------------------------------------------------
+# Data retention (v0.24) -- `netscope prune`: the explicit, opt-in way to
+# keep the measurement log bounded. Raw history only; learned baselines and
+# saved services are never touched.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PruneResult:
+    """What a retention pass found (and, unless it was a dry run, removed)."""
+
+    cutoff: datetime
+    older_than_days: int
+    measurements: int
+    route_snapshots: int
+    dry_run: bool
+    bytes_before: int | None = None
+    bytes_after: int | None = None
+
+
+def prune_history(
+    container: Container,
+    *,
+    older_than_days: int,
+    dry_run: bool = False,
+    vacuum: bool = False,
+    now: datetime | None = None,
+) -> PruneResult:
+    """Drop measurements and route snapshots older than `older_than_days`
+    (v0.24 data retention).
+
+    The log only ever grew: a 30-second `monitor` writes ~11,500 rows a
+    day -- about 200 MB every three months. This is the explicit, opt-in way
+    to keep it bounded -- nothing ever prunes on its own. It removes raw
+    history only: the learned baselines (their own tables, the summary
+    of everything ever observed) and the saved service list are never
+    touched, so "your normal" survives a prune intact. `dry_run` counts
+    without deleting; `vacuum` then rebuilds the file so the freed space
+    is returned to the disk.
+
+    Raises ValueError for a window under one day, and RuntimeError when
+    no measurement log is wired (there is nothing to prune).
+    """
+    if older_than_days < 1:
+        raise ValueError(f"older_than_days must be at least 1, got {older_than_days!r}")
+    measurements_repo = container.measurement_repository
+    if measurements_repo is None:
+        raise RuntimeError("no measurement log is wired -- there is nothing to prune")
+    cutoff = (now if now is not None else utcnow()) - timedelta(days=older_than_days)
+    routes_repo = container.route_repository
+    if dry_run:
+        return PruneResult(
+            cutoff=cutoff,
+            older_than_days=older_than_days,
+            measurements=measurements_repo.count_older_than(cutoff),
+            route_snapshots=routes_repo.count_older_than(cutoff) if routes_repo is not None else 0,
+            dry_run=True,
+        )
+    measurements = measurements_repo.delete_older_than(cutoff)
+    route_snapshots = routes_repo.delete_older_than(cutoff) if routes_repo is not None else 0
+    bytes_before = bytes_after = None
+    if vacuum:
+        bytes_before = measurements_repo.storage_bytes()
+        measurements_repo.vacuum()
+        bytes_after = measurements_repo.storage_bytes()
+    return PruneResult(
+        cutoff=cutoff,
+        older_than_days=older_than_days,
+        measurements=measurements,
+        route_snapshots=route_snapshots,
+        dry_run=False,
+        bytes_before=bytes_before,
+        bytes_after=bytes_after,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -337,13 +337,19 @@ def _evidence_from_metric_baseline(
         # return 0.0 here too (division-by-zero guard), which would be
         # indistinguishable from "value == mean" if relied on directly
         # (same TASK-025 precedent). Checked explicitly instead.
-        if value == baseline_metric.mean:
+        #
+        # A value BELOW the stable mean is an improvement for every
+        # lower-is-better metric diagnosed here (v0.24) -- healthy
+        # evidence, never CRITICAL. Its distance has no sigma to be
+        # expressed in, so `deviation` stays None rather than a made-up
+        # number; only the exact match is a measured deviation of 0.
+        if value <= baseline_metric.mean:
             return Evidence(
                 metric=metric,
                 tested=True,
                 observed_value=value,
                 expected_value=baseline_metric.mean,
-                deviation=0.0,
+                deviation=0.0 if value == baseline_metric.mean else None,
                 source=source,
                 severity=Severity.INFO,
                 confidence=1.0,

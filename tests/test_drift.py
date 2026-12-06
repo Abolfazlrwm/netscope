@@ -527,3 +527,22 @@ def test_run_drift_analysis_pins_the_callers_clock():
     assert pinned.end == NOW
     assert shifted.end == NOW - timedelta(days=30)
     assert shifted.overall == DRIFT_INSUFFICIENT  # both windows now sit in the future, empty
+
+
+def test_growth_from_a_zero_older_median_is_degrading_not_stable():
+    """v0.24: LAN jitter often reads 0.0 ms; 0.0 -> 20 ms has no relative
+    change to compute, which used to veto the verdict ("stable")."""
+    older = [icmp("gw", days_ago=10, latency=2.0, jitter=0.0) for _ in range(6)]
+    recent = [icmp("gw", days_ago=2, latency=2.0, jitter=20.0) for _ in range(6)]
+    report = analyze_drift(older + recent, target="gw", now=NOW)
+    jitter = next(v for v in report.vitals if v.vital == "jitter")
+    assert jitter.verdict == "degrading"
+    assert jitter.change_pct is None  # still honestly undefined, never a made-up number
+    assert report.overall == "degrading"
+
+
+def test_a_tiny_rise_from_zero_still_has_to_clear_the_absolute_floor():
+    older = [icmp("gw", days_ago=10, latency=2.0, jitter=0.0) for _ in range(6)]
+    recent = [icmp("gw", days_ago=2, latency=2.0, jitter=0.5) for _ in range(6)]
+    report = analyze_drift(older + recent, target="gw", now=NOW)
+    assert next(v for v in report.vitals if v.vital == "jitter").verdict == "stable"

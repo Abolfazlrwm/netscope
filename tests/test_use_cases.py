@@ -44,6 +44,7 @@ from netscope.core.models import (
     Severity,
 )
 from netscope.persistence.baseline_repository import BaselineRepository
+from netscope.persistence.measurement_repository import MeasurementRepository
 
 
 @dataclass
@@ -790,7 +791,11 @@ def test_round_persists_only_the_baseline_itself():
     """v0.2 persistence contract: the round persists the *baseline* via
     the container's BaselineRepository (that is the whole point of
     learned baselines outliving a process), but still never persists
-    measurements itself -- that stays the caller's job."""
+    measurements itself -- that stays the caller's job.
+
+    v0.24: the baseline is persisted through `merge()` (this round's new
+    observations folded into the stored state), never `save()` (a
+    whole-copy overwrite that discarded concurrent processes' learning)."""
     import ast
     import inspect
 
@@ -798,8 +803,9 @@ def test_round_persists_only_the_baseline_itself():
     body_without_docstring = tree.body[0].body[1:]  # skip the docstring Expr node
     code_only = ast.unparse(ast.Module(body=body_without_docstring, type_ignores=[]))
     assert "MeasurementRepository" not in code_only
-    # Exactly one .save() call, and it is the baseline repository's.
-    assert code_only.count(".save(") == 1
+    # Exactly one persistence call, and it is the baseline repository's merge.
+    assert code_only.count(".merge(") == 1
+    assert code_only.count(".save(") == 0
     assert "baseline_repository" in code_only
 
 
@@ -1170,3 +1176,74 @@ def test_measurement_round_confirms_gateway_loss_before_scoring():
     merged = gateway_readings[0]
     assert merged.extra["loss_confirmed"] is False
     assert merged.extra["loss_rounds"] == [25.0, 0.0, 0.0]
+
+
+# ---------------------------------------------------------------------------
+# v0.24: concurrent processes share one baseline without losing learning
+# ---------------------------------------------------------------------------
+
+
+def test_two_processes_running_rounds_keep_each_others_learning(tmp_path):
+    """A `monitor` loop and an ad-hoc `diagnose` share ~/.netscope/netscope.db.
+    Each loads the baseline when it starts. Before v0.24 each round saved
+    its whole in-memory copy, so the second process's round erased the
+    first one's learning; now each round merges only what it observed."""
+    db = tmp_path / "shared.db"
+
+    def process(dns_target: str) -> tuple[Container, NetScopeConfig]:
+        probes = {
+            ProbeType.ICMP: _FakeProbe(ProbeType.ICMP, latency_ms=20.0),
+            ProbeType.DNS: _FakeProbe(ProbeType.DNS, latency_ms=5.0),
+            ProbeType.HTTP: _FakeProbe(ProbeType.HTTP, latency_ms=40.0),
+        }
+        container = Container(probe_registry=ProbeRegistry(probes=probes), baseline_repository=BaselineRepository.open(db))
+        return container, NetScopeConfig(public_dns_target=dns_target)
+
+    monitor, monitor_config = process("1.1.1.1")
+    adhoc, adhoc_config = process("9.9.9.9")
+    monitor_baseline = monitor.load_baseline()  # both start before either has learned anything
+    adhoc_baseline = adhoc.load_baseline()
+
+    for _ in range(3):
+        run_measurement_round(monitor, monitor_config, baseline=monitor_baseline)
+    run_measurement_round(adhoc, adhoc_config, baseline=adhoc_baseline)
+
+    stored = BaselineRepository.open(db).load()
+    assert stored.latency["1.1.1.1"].count == 3  # the monitor's learning survived the ad-hoc round
+    assert stored.latency["9.9.9.9"].count == 1
+    assert stored.latency["example.com"].count == 4  # a target both measured counts every sample
+
+
+# ---------------------------------------------------------------------------
+# v0.24: one place records what a round measured -- the TUI included
+# ---------------------------------------------------------------------------
+
+
+def test_record_measurements_appends_to_the_log_and_counts():
+    from netscope.app.use_cases import record_measurements
+
+    repo = MeasurementRepository.open(":memory:")
+    container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=repo)
+    measurements = [RawMeasurement(probe_type=ProbeType.ICMP, target="1.1.1.1", success=True, latency_ms=9.0)]
+    assert record_measurements(container, measurements) == 1
+    assert len(repo.recent("1.1.1.1")) == 1
+
+
+def test_record_measurements_without_a_log_is_an_honest_no_op():
+    from netscope.app.use_cases import record_measurements
+
+    container = Container(probe_registry=ProbeRegistry(probes={}))
+    assert record_measurements(container, [RawMeasurement(probe_type=ProbeType.ICMP, target="x")]) == 0
+
+
+def test_run_and_record_round_logs_every_measurement_the_round_learned_from():
+    from netscope.app.use_cases import run_and_record_round
+
+    repo = MeasurementRepository.open(":memory:")
+    probes = {pt: _FakeProbe(pt) for pt in (ProbeType.ICMP, ProbeType.DNS, ProbeType.HTTP)}
+    container = Container(probe_registry=ProbeRegistry(probes=probes), measurement_repository=repo)
+    config = NetScopeConfig()
+    measurements, _experience, _diagnosis = run_and_record_round(container, config, gateway=None, baseline=UserBaseline())
+    logged = repo.latest(limit=50)
+    assert len(logged) == len(measurements) == 3
+    assert {m.target for m in logged} == {config.public_dns_target, config.dns_lookup_domain, config.public_cdn_url}

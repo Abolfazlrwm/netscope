@@ -103,3 +103,16 @@ def test_explain_does_not_crash_with_empty_evidence_and_ruled_out():
 def test_explain_returns_a_single_string():
     d = Diagnosis(classification=Hypothesis.GENERAL_CONNECTIVITY_ISSUE, confidence=0.5, evidence=[], ruled_out=[])
     assert isinstance(explain(d), str)
+
+
+def test_readings_are_printed_to_one_decimal_not_as_raw_floats():
+    """v0.24: the explanation printed `observed 23.456789012 (expected
+    ~19.12345678)`; every other surface rounds to one decimal."""
+    d = Diagnosis(
+        classification=Hypothesis.DNS_ISSUE,
+        evidence=[Evidence(metric="dns_latency", observed_value=23.456789012, expected_value=19.12345678, severity=Severity.CRITICAL)],
+        confidence=0.9,
+    )
+    text = explain(d)
+    assert "dns_latency: observed 23.5 (expected ~19.1)" in text
+    assert "23.456789012" not in text

@@ -42,6 +42,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from rich.markup import escape
 from textual import work
 from textual.app import App
 from textual.binding import Binding
@@ -52,7 +53,7 @@ from netscope.app.config import NetScopeConfig
 from netscope.app.container import Container, build_container
 from netscope.app.gateway import resolve_gateway
 from netscope.app.monitoring import IncidentTransition, MonitorSession
-from netscope.app.use_cases import run_measurement_round
+from netscope.app.use_cases import run_and_record_round
 from netscope.core.models import Diagnosis, ExperienceEvent, RawMeasurement
 from netscope.ui.tui.screens.dashboard import DashboardScreen
 from netscope.ui.tui.screens.diagnostics import DiagnosticsScreen
@@ -173,7 +174,7 @@ class NetScopeTUI(App):
         self._register_screen("services", ServicesScreen())
 
         self.log_line(
-            f"[dim]every {self._interval:g}s · gateway: {self._gateway or 'not detected'}"
+            f"[dim]every {self._interval:g}s · gateway: {escape(self._gateway or 'not detected')}"
             f" · keys: d dashboard · n network · p route · e evidence · h history · s services · r round now · q quit[/dim]"
         )
 
@@ -219,11 +220,14 @@ class NetScopeTUI(App):
     def _run_round_worker(self) -> None:
         container = self.container
         config = self.config
-        round_fn: RoundFn = self._round_fn or run_measurement_round
+        # The default round also logs what it measured (v0.24): before,
+        # dashboard rounds were learned into the baseline but never
+        # recorded, so `history`, `report` and `drift` could not see them.
+        round_fn: RoundFn = self._round_fn or run_and_record_round
         try:
             measurements, experience, diagnosis = round_fn(container, config, self._gateway)
         except Exception as exc:  # noqa: BLE001 -- a failed round is reported, never fatal
-            self.call_from_thread(self.log_line, f"[red]round failed: {exc}[/red]")
+            self.call_from_thread(self.log_line, f"[red]round failed: {escape(str(exc))}[/red]")
             return
         self.post_message(RoundDone(measurements=measurements, experience=experience, diagnosis=diagnosis))
 

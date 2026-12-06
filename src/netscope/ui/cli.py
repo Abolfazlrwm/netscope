@@ -62,15 +62,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from collections.abc import Callable
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
-from netscope.app.config import NetScopeConfig, load_config
-from netscope.app.container import Container, build_container, configure_logging
+from netscope.app import paths
+from netscope.app.config import ConfigError, NetScopeConfig, load_config
+from netscope.app.container import Container, StorageUnavailableError, build_container, configure_logging
 from netscope.app.doctor import run_doctor
 from netscope.app.gateway import AUTO_SENTINEL, resolve_gateway
 from netscope.app.monitoring import DriftAlarmKind, DriftAlarmSession, MonitorSession, TransitionType
@@ -92,7 +96,9 @@ from netscope.app.use_cases import (
     check_service,
     check_target,
     list_services,
+    prune_history,
     recent_rounds,
+    record_measurements,
     remove_service,
     run_drift_analysis,
     run_measurement_round,
@@ -103,7 +109,9 @@ from netscope.app.use_cases import (
 from netscope.core.models import Diagnosis, ExperienceEvent, ProbeType, RawMeasurement
 from netscope.explanation.explainer import explain
 from netscope.ui.completions import completion_script, completion_shells
+from netscope.ui.output import write_text_atomic
 from netscope.ui.render import (
+    certificate_warnings,
     console,
     diagnosis_panel,
     format_time,
@@ -117,6 +125,42 @@ from netscope.ui.render import (
 
 # The five per-service check types, in a stable CLI-friendly order.
 _CHECK_CHOICES = ("icmp", "dns", "tcp", "tls", "http")
+
+
+def _positive_int(text: str) -> int:
+    """argparse type: an integer >= 1 (a window of 0 days or a limit of
+    -3 rounds is a typo, and used to surface as a raw ValueError
+    traceback from deep inside the use case)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {text!r}")
+    return value
+
+
+def _non_negative_int(text: str) -> int:
+    """argparse type: an integer >= 0 (where 0 means "off" / "forever")."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be an integer >= 0, got {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be an integer >= 0, got {text!r}")
+    return value
+
+
+def _positive_seconds(text: str) -> float:
+    """argparse type: a finite number of seconds > 0 (`--interval -1`
+    used to crash `time.sleep`, and `--seconds 0` the speed probe)."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a positive number of seconds, got {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number of seconds, got {text!r}")
+    return value
 
 
 def package_version() -> str:
@@ -204,7 +248,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="show recent measurement rounds from the local log",
         parents=[global_options],
     )
-    history.add_argument("--limit", type=int, default=20, help="maximum number of rounds to show (default: 20)")
+    history.add_argument("--limit", type=_positive_int, default=20, help="maximum number of rounds to show (default: 20)")
     history.add_argument(
         "--csv",
         default=None,
@@ -221,7 +265,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     drift.add_argument("target", help="hostname or IP whose stored history to watch")
     drift.add_argument(
         "--days",
-        type=int,
+        type=_positive_int,
         default=7,
         help="recent window length in days; the comparison window is the same length before it (default: 7)",
     )
@@ -244,12 +288,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="run continuous measurement rounds with incident detection (Ctrl+C to stop)",
         parents=[global_options],
     )
-    monitor.add_argument("--interval", type=float, default=30.0, help="seconds between rounds (default: 30)")
-    monitor.add_argument("--rounds", type=int, default=0, help="number of rounds before stopping (0 = until Ctrl+C)")
+    monitor.add_argument("--interval", type=_positive_seconds, default=30.0, help="seconds between rounds (default: 30)")
+    monitor.add_argument("--rounds", type=_non_negative_int, default=0, help="number of rounds before stopping (0 = until Ctrl+C)")
     monitor.add_argument("--gateway", default=AUTO_SENTINEL, help="gateway to probe: an IP, 'auto', or 'none'")
     monitor.add_argument(
         "--drift-every",
-        type=int,
+        type=_non_negative_int,
         default=0,
         metavar="N",
         help="evaluate the drift watch every N rounds for every target the round measured, and raise alarms on degrading verdicts (default: off)",
@@ -268,7 +312,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     speed.add_argument("--url", default=None, help="download URL to measure (default: the bandwidth_url config key)")
     speed.add_argument(
         "--seconds",
-        type=float,
+        type=_positive_seconds,
         default=None,
         help="measurement window in seconds (default: the bandwidth_seconds config key)",
     )
@@ -279,7 +323,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="export a self-contained evidence report from the local measurement log (markdown, or --json)",
         parents=[global_options],
     )
-    report.add_argument("--days", type=int, default=7, help="window length in days, ending now (default: 7)")
+    report.add_argument("--days", type=_positive_int, default=7, help="window length in days, ending now (default: 7)")
     report.add_argument("--target", default=None, help="restrict the report to one target (default: every target in the window)")
     report.add_argument("--out", default=None, help="write the markdown report to a file (UTF-8) instead of stdout")
     report.add_argument(
@@ -301,6 +345,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="write Prometheus text exposition metrics (textfile-collector format) to FILE (UTF-8); ignored under --json",
     )
     report.add_argument("--json", action="store_true", help="output machine-readable JSON instead of markdown")
+
+    prune = subparsers.add_parser(
+        "prune",
+        help="delete stored measurements and route snapshots older than N days (learned baselines and saved services are kept)",
+        parents=[global_options],
+    )
+    prune.add_argument(
+        "--older-than",
+        type=_positive_int,
+        required=True,
+        metavar="DAYS",
+        help="delete history older than this many days (required: nothing is ever pruned by default)",
+    )
+    prune.add_argument("--dry-run", action="store_true", help="only count what would be deleted; change nothing")
+    prune.add_argument("--vacuum", action="store_true", help="afterwards, rebuild the database file so the freed space returns to the disk")
+    prune.add_argument("--json", action="store_true", help="output machine-readable JSON instead of styled text")
 
     service = subparsers.add_parser(
         "service",
@@ -378,10 +438,7 @@ def run_diagnose_command(
     """
     resolved_gateway = resolve_gateway(gateway, config) if gateway is not None else config.gateway
     measurements, experience, diagnosis = run_measurement_round(container, config, gateway=resolved_gateway)
-
-    if container.measurement_repository is not None:
-        for measurement in measurements:
-            container.measurement_repository.save(measurement)
+    record_measurements(container, measurements)
 
     if json_output:
         report = build_diagnose_report(measurements, experience, diagnosis, gateway=resolved_gateway)
@@ -396,7 +453,7 @@ def run_diagnose_command(
     c.print(diagnosis_panel(diagnosis))
     if resolved_gateway is None:
         c.print(
-            "[dim]Tip: no gateway probed -- pass --gateway auto (or set gateway in ~/.netscope/config.toml) "
+            f"[dim]Tip: no gateway probed -- pass --gateway auto (or set gateway in {escape(str(paths.config_path()))}) "
             "to localize Wi-Fi/router vs. ISP issues.[/dim]"
         )
     c.print()
@@ -432,10 +489,7 @@ def run_check_command(
     plus score and diagnosis -- the same pipeline a Service goes
     through, on any target the user names."""
     measurements, experience, diagnosis = check_target(target, container, checks)
-
-    if container.measurement_repository is not None:
-        for measurement in measurements:
-            container.measurement_repository.save(measurement)
+    record_measurements(container, measurements)
 
     if json_output:
         report = build_diagnose_report(measurements, experience, diagnosis, gateway=None)
@@ -457,6 +511,8 @@ def _print_check_result(measurements: list[RawMeasurement], experience: Experien
     c.print()
     c.print(f"Experience score: {experience.score:.0f}/100 ({experience.level.value})")
     c.print(measurements_table(measurements, title=title))
+    for warning in certificate_warnings(measurements):
+        c.print(warning)
     c.print()
     c.print(diagnosis_panel(diagnosis))
     c.print()
@@ -483,15 +539,15 @@ def run_service_add_command(container: Container, name: str, host: str, checks: 
     try:
         service, created = save_service(name, host, checks, container)
     except (ValueError, RuntimeError) as exc:
-        console().print(f"[red]{exc}[/red]")
+        console().print(f"[red]{escape(str(exc))}[/red]")
         return 1
 
     checks_text = ", ".join(check.value for check in _ordered_service_checks(service.enabled_checks)) or "none yet"
     if created:
-        console().print(f"Saved service [bold]{service.name}[/] — {service.host} (checks: {checks_text})")
-        console().print(f"[dim]run it anytime:[/] netscope service check {service.name}")
+        console().print(f"Saved service [bold]{escape(service.name)}[/] — {escape(service.host)} (checks: {checks_text})")
+        console().print(f"[dim]run it anytime:[/] netscope service check {escape(service.name)}")
     else:
-        console().print(f"Updated service [bold]{service.name}[/] — host {service.host} (checks: {checks_text})")
+        console().print(f"Updated service [bold]{escape(service.name)}[/] — host {escape(service.host)} (checks: {checks_text})")
     return 0
 
 
@@ -531,7 +587,10 @@ def run_service_list_command(container: Container, *, json_output: bool = False)
     table.add_column("Checks")
     for svc in services:
         checks_text = ", ".join(check.value for check in _ordered_service_checks(svc.enabled_checks)) or "[dim]none yet[/]"
-        table.add_row(svc.name, svc.host, checks_text)
+        # Name and host are user-supplied text: Text() cells are never
+        # parsed as markup, so a name like "office [vpn]" renders
+        # verbatim and "x[/]" cannot crash the listing.
+        table.add_row(Text(svc.name), Text(svc.host), checks_text)
     c.print()
     c.print(table)
     c.print(f"\n[dim]{len(services)} service{'s' if len(services) != 1 else ''} · run one:[/] netscope service check NAME")
@@ -545,19 +604,19 @@ def run_service_remove_command(container: Container, name: str) -> int:
     try:
         removed = remove_service(name, container)
     except RuntimeError as exc:
-        console().print(f"[red]{exc}[/red]")
+        console().print(f"[red]{escape(str(exc))}[/red]")
         return 1
 
     if removed:
-        console().print(f"Removed service [bold]{name}[/]")
+        console().print(f"Removed service [bold]{escape(name)}[/]")
         return 0
 
     saved = [svc.name for svc in list_services(container)]
     c = console()
     if saved:
-        c.print(f"[red]no saved service named '{name}'[/] [dim](saved: {', '.join(saved)})[/]")
+        c.print(f"[red]no saved service named '{escape(name)}'[/] [dim](saved: {escape(', '.join(saved))})[/]")
     else:
-        c.print(f"[red]no saved service named '{name}'[/] [dim](the saved list is empty)[/]")
+        c.print(f"[red]no saved service named '{escape(name)}'[/] [dim](the saved list is empty)[/]")
     return 1
 
 
@@ -572,16 +631,13 @@ def run_service_check_command(container: Container, name: str, *, json_output: b
     if service is None:
         c = console()
         if saved:
-            c.print(f"[red]no saved service named '{name}'[/] [dim](saved: {', '.join(sorted(saved))})[/]")
+            c.print(f"[red]no saved service named '{escape(name)}'[/] [dim](saved: {escape(', '.join(sorted(saved)))})[/]")
         else:
-            c.print(f"[red]no saved service named '{name}'[/] [dim](the saved list is empty -- add one with netscope service add)[/]")
+            c.print(f"[red]no saved service named '{escape(name)}'[/] [dim](the saved list is empty -- add one with netscope service add)[/]")
         return 1
 
     measurements, experience, diagnosis = check_service(service, container)
-
-    if container.measurement_repository is not None:
-        for measurement in measurements:
-            container.measurement_repository.save(measurement)
+    record_measurements(container, measurements)
 
     if json_output:
         report = build_diagnose_report(measurements, experience, diagnosis, gateway=None)
@@ -643,7 +699,7 @@ def run_route_command(
 
     c = console()
     if not result.success:
-        c.print(f"Could not trace the route to {target}: {result.measurement.error or 'unknown error'}")
+        c.print(f"Could not trace the route to {escape(target)}: {escape(result.measurement.error or 'unknown error')}")
         return 1
 
     snapshot = result.snapshot
@@ -653,10 +709,10 @@ def run_route_command(
     c.print(route_table(snapshot.hops, title=f"Route to {target} ({hop_count} hop{'s' if hop_count != 1 else ''})"))
     c.print(
         f"  [dim]ASN data: {'available' if container.asn_lookup is not None else 'not configured'} "
-        f"(drop an ASN database at ~/.netscope/ipasn.dat to enable AS numbers)[/dim]"
+        f"(drop an ASN database at {escape(str(paths.ipasn_path()))} to enable AS numbers)[/dim]"
     )
 
-    c.print(f"Route stability: {route_stability_summary(result.churn, result.prior_runs)}")
+    c.print(f"Route stability: {escape(route_stability_summary(result.churn, result.prior_runs))}")
     if not result.churn.is_stable and result.churn.change_count > 1:
         c.print(
             f"  [dim]{result.churn.change_count} path change(s) across the last {result.churn.snapshot_count} runs -- "
@@ -709,16 +765,16 @@ def run_history_command(
         # Explicit UTF-8 and newline="": the CSV is an export artifact
         # someone opens in a spreadsheet, and Windows consoles default
         # to legacy code pages just as they always have.
-        with open(csv_out, "w", encoding="utf-8", newline="") as fh:
-            fh.write(history_rounds_csv(rounds))
+        if not _write_output(csv_out, history_rounds_csv(rounds), newline=""):
+            return 1
         measurements = sum(len(r.measurements) for r in rounds)
         tail = " -- the log has no rounds yet, so the file carries the header only" if not rounds else ""
-        console().print(f"CSV export ({measurements} measurement(s) in {len(rounds)} round(s)) written to [bold]{csv_out}[/bold]{tail}")
+        console().print(f"CSV export ({measurements} measurement(s) in {len(rounds)} round(s)) written to [bold]{escape(csv_out)}[/bold]{tail}")
         return 0
 
     c = console()
     if not rounds:
-        c.print("No history yet -- run [bold]netscope diagnose[/bold] first; every round is saved locally in ~/.netscope/netscope.db")
+        c.print(f"No history yet -- run [bold]netscope diagnose[/bold] first; every round is saved locally in {escape(str(paths.database_path()))}")
         return 0
 
     from rich.table import Table as RichTable
@@ -735,7 +791,7 @@ def run_history_command(
         ok = sum(1 for m in r.measurements if m.success)
         failed = [m for m in r.measurements if not m.success]
         detail = "; ".join(f"{m.probe_type.value}: {truncate(m.error, 40)}" for m in failed) if failed else "all checks ok"
-        table.add_row(format_time(r.timestamp), score, level, f"{ok}/{len(r.measurements)}", detail)
+        table.add_row(format_time(r.timestamp), score, level, f"{ok}/{len(r.measurements)}", Text(detail))
     c.print()
     c.print(table)
     scores = [r.experience.score for r in rounds if r.experience]
@@ -851,14 +907,14 @@ def run_drift_command(container: Container, target: str, *, days: int = 7, json_
     c.print()
     if total_samples == 0:
         c.print(
-            f"No stored history for [bold]{target}[/bold] in the last {2 * days} days -- "
-            f"run [bold]netscope check {target}[/bold] regularly; the watch needs two windows of stored rounds."
+            f"No stored history for [bold]{escape(target)}[/bold] in the last {2 * days} days -- "
+            f"run [bold]netscope check {escape(target)}[/bold] regularly; the watch needs two windows of stored rounds."
         )
         c.print()
         return 0
 
     c.print(
-        f"[bold]Drift watch: {target}[/bold]  [dim]"
+        f"[bold]Drift watch: {escape(target)}[/bold]  [dim]"
         f"older window {report.window_start:%Y-%m-%d %H:%M} -> {report.boundary:%Y-%m-%d %H:%M} | "
         f"recent window {report.boundary:%Y-%m-%d %H:%M} -> {report.end:%Y-%m-%d %H:%M}[/dim]"
     )
@@ -882,7 +938,7 @@ def run_drift_command(container: Container, target: str, *, days: int = 7, json_
     overall_label = _DRIFT_VERDICT_LABELS[report.overall]
     c.print(f"Overall: [{overall_style}]{overall_label}[/]")
     for sentence in report.evidence:
-        c.print(f"  [dim]{sentence}[/dim]")
+        c.print(f"  [dim]{escape(sentence)}[/dim]")
     c.print("  [dim]windows are inclusive on both ends; readings outside them are ignored -- --json carries every sample count[/dim]")
     if fail_on_degrading and report.overall == "degrading":
         c.print("[bold red]drift alarm: exiting 1 — the verdict is degrading[/bold red]")
@@ -919,6 +975,7 @@ def run_doctor_command(
     raw_icmp_test=None,
     platform_name=None,
     now=None,
+    database_error: str | None = None,
 ) -> int:
     """Runs the `doctor` command: the app layer's run_doctor use case
     (the inspection lives there, never here), then presentation.
@@ -944,6 +1001,7 @@ def run_doctor_command(
         raw_icmp_test=raw_icmp_test,
         platform_name=platform_name,
         now=now,
+        database_error=database_error,
     )
 
     if json_output:
@@ -971,7 +1029,8 @@ def run_doctor_command(
     table.add_column("Detail")
     for check in report.checks:
         style = _DOCTOR_STATUS_STYLES[check.status]
-        table.add_row(check.name, f"[{style}]{check.status}[/]", check.detail)
+        # Details quote file paths and config keys -- user text, never markup.
+        table.add_row(check.name, f"[{style}]{check.status}[/]", Text(check.detail))
     c.print(table)
 
     overall_style = _DOCTOR_STATUS_STYLES[report.overall]
@@ -1033,7 +1092,7 @@ def run_report_command(
     try:
         report = build_evidence_report(container, days=days, target=target, until=until)
     except ValueError as exc:
-        console().print(f"[red]{exc}[/red]")
+        console().print(f"[red]{escape(str(exc))}[/red]")
         return 2
 
     if json_output:
@@ -1044,17 +1103,17 @@ def run_report_command(
     if out is not None:
         # Explicit UTF-8: the report carries arrows, middle dots and
         # ellipses, and Windows consoles default to legacy code pages.
-        with open(out, "w", encoding="utf-8") as fh:
-            fh.write(markdown)
-        console().print(f"Evidence report ({report.measurements} measurement(s), {report.failures} failed) written to [bold]{out}[/bold]")
+        if not _write_output(out, markdown):
+            return 1
+        console().print(f"Evidence report ({report.measurements} measurement(s), {report.failures} failed) written to [bold]{escape(out)}[/bold]")
     else:
         print(markdown)
 
     if html_out is not None:
-        with open(html_out, "w", encoding="utf-8") as fh:
-            fh.write(evidence_report_html(report))
+        if not _write_output(html_out, evidence_report_html(report)):
+            return 1
         console().print(
-            f"HTML report ({report.measurements} measurement(s), {report.failures} failed) written to [bold]{html_out}[/bold] -- open it in any browser, it needs nothing else"
+            f"HTML report ({report.measurements} measurement(s), {report.failures} failed) written to [bold]{escape(html_out)}[/bold] -- open it in any browser, it needs nothing else"
         )
 
     if csv_out is not None:
@@ -1064,18 +1123,87 @@ def run_report_command(
         # table cap rides on the confirmation line instead.
         truncated = sum(t.truncated for t in report.target_reports)
         note = f" ({truncated} row(s) past the table cap omitted)" if truncated else ""
-        with open(csv_out, "w", encoding="utf-8", newline="") as fh:
-            fh.write(evidence_report_csv(report))
+        if not _write_output(csv_out, evidence_report_csv(report), newline=""):
+            return 1
         console().print(
-            f"CSV evidence table ({report.measurements} measurement(s), {report.failures} failed) written to [bold]{csv_out}[/bold]{note}"
+            f"CSV evidence table ({report.measurements} measurement(s), {report.failures} failed) written to [bold]{escape(csv_out)}[/bold]{note}"
         )
 
     if prometheus_out is not None:
-        with open(prometheus_out, "w", encoding="utf-8", newline="") as fh:
-            fh.write(evidence_report_prometheus(report))
+        # Atomic replace matters most here: node_exporter's textfile
+        # collector may scrape this path at any moment.
+        if not _write_output(prometheus_out, evidence_report_prometheus(report), newline=""):
+            return 1
         console().print(
-            f"Prometheus metrics ({report.measurements} measurement(s), {report.failures} failed) written to [bold]{prometheus_out}[/bold] -- text exposition format, ready for a textfile collector or scraper"
+            f"Prometheus metrics ({report.measurements} measurement(s), {report.failures} failed) written to [bold]{escape(prometheus_out)}[/bold] -- text exposition format, ready for a textfile collector or scraper"
         )
+    return 0
+
+
+def _write_output(path: str, content: str, *, newline: str | None = None) -> bool:
+    """Write one requested output file atomically (ui/output.py); on
+    failure print one clean line naming the path and the reason and
+    return False, so the command exits 1 instead of dumping a traceback
+    for a missing directory or a read-only destination."""
+    try:
+        write_text_atomic(path, content, newline=newline)
+    except OSError as exc:
+        console().print(f"[red]netscope: cannot write {escape(path)}:[/red] {escape(exc.strerror or str(exc))}")
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# prune (v0.24)
+# ---------------------------------------------------------------------------
+
+
+def run_prune_command(
+    container: Container,
+    *,
+    older_than_days: int,
+    dry_run: bool = False,
+    vacuum: bool = False,
+    json_output: bool = False,
+    now: datetime | None = None,
+) -> int:
+    """Runs `netscope prune`: the explicit data-retention pass. Exit 0 on
+    success (including a dry run or nothing to delete), 1 when no log is
+    wired."""
+    try:
+        result = prune_history(container, older_than_days=older_than_days, dry_run=dry_run, vacuum=vacuum, now=now)
+    except RuntimeError as exc:
+        console().print(f"[red]{escape(str(exc))}[/red]")
+        return 1
+
+    if json_output:
+        payload = {
+            "tool": "netscope",
+            "report": "prune",
+            "dry_run": result.dry_run,
+            "older_than_days": result.older_than_days,
+            "cutoff": result.cutoff.isoformat(),
+            "measurements": result.measurements,
+            "route_snapshots": result.route_snapshots,
+            "bytes_before": result.bytes_before,
+            "bytes_after": result.bytes_after,
+        }
+        console().print_json(json.dumps(payload))
+        return 0
+
+    c = console()
+    verb = "Would delete" if result.dry_run else "Deleted"
+    c.print(
+        f"{verb} {result.measurements:,} measurement(s) and {result.route_snapshots:,} route snapshot(s) "
+        f"older than {result.cutoff:%Y-%m-%d %H:%M} UTC ({result.older_than_days} day(s))."
+    )
+    c.print("[dim]learned baselines and saved services are never touched -- your normal survives a prune[/dim]")
+    if result.dry_run:
+        c.print("[dim]dry run: nothing was changed -- run again without --dry-run to delete[/dim]")
+    elif result.bytes_before is not None and result.bytes_after is not None:
+        c.print(f"Database compacted: {result.bytes_before / 1e6:,.1f} MB -> {result.bytes_after / 1e6:,.1f} MB")
+    elif result.measurements or result.route_snapshots:
+        c.print("[dim]the file keeps its size until compacted -- add --vacuum to return the space to the disk[/dim]")
     return 0
 
 
@@ -1153,15 +1281,21 @@ def run_monitor_command(
             except KeyboardInterrupt:
                 raise
             except Exception as exc:  # noqa: BLE001 -- one bad round must not kill the monitor
-                c.print(f"[red]round {executed}: measurement failed: {exc}[/red]")
+                c.print(f"[red]round {executed}: measurement failed: {escape(str(exc))}[/red]")
                 if rounds > 0:
                     continue
                 sleep(interval)
                 continue
 
-            for measurement in measurements:
-                if container.measurement_repository is not None:
-                    container.measurement_repository.save(measurement)
+            try:
+                record_measurements(container, measurements)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- a log that is briefly unwritable must not kill the monitor
+                # The round WAS measured -- show it and keep going; only its
+                # log entry is lost, and the line says so (v0.24: a locked or
+                # full database used to end the whole monitor with a traceback).
+                c.print(f"[yellow]round {executed}: measured, but not saved to the log: {escape(str(exc))}[/yellow]")
 
             failed = sum(1 for m in measurements if not m.success)
             c.print(
@@ -1171,7 +1305,7 @@ def run_monitor_command(
 
             transition = session.process(diagnosis)
             if transition.kind is TransitionType.OPENED and transition.incident is not None and transition.incident.diagnosis is not None:
-                c.print(f"  [bold red]⚠ incident OPENED[/bold red] — {explain(transition.incident.diagnosis)}")
+                c.print(f"  [bold red]⚠ incident OPENED[/bold red] — {escape(explain(transition.incident.diagnosis))}")
             elif transition.kind is TransitionType.UPDATED and transition.incident is not None:
                 c.print("  [red]• incident ongoing[/red]")
             elif transition.kind is TransitionType.CLOSED and transition.incident is not None:
@@ -1187,11 +1321,11 @@ def run_monitor_command(
                     if alarm_transition.kind is DriftAlarmKind.RAISED and alarm_transition.report is not None:
                         evidence = " ".join(alarm_transition.report.evidence[:2])
                         detail = evidence if evidence else f"overall verdict: {alarm_transition.report.overall}"
-                        c.print(f"  [bold red]⚠ drift alarm RAISED[/bold red] — {target}: {detail}")
+                        c.print(f"  [bold red]⚠ drift alarm RAISED[/bold red] — {escape(target)}: {escape(detail)}")
                     elif alarm_transition.kind is DriftAlarmKind.ONGOING:
-                        c.print(f"  [red]• drift alarm ongoing[/red] — {target}")
+                        c.print(f"  [red]• drift alarm ongoing[/red] — {escape(target)}")
                     elif alarm_transition.kind is DriftAlarmKind.CLEARED:
-                        c.print(f"  [green]✓ drift alarm CLEARED[/green] — {target}")
+                        c.print(f"  [green]✓ drift alarm CLEARED[/green] — {escape(target)}")
 
             if executed < rounds or rounds <= 0:
                 sleep(interval)
@@ -1204,7 +1338,7 @@ def run_monitor_command(
 
     active_alarms = sorted(t for t, s in alarm_sessions.items() if s.last_verdict == "degrading")
     if active_alarms:
-        c.print("[yellow]note: a drift alarm was still active when monitoring stopped — " + ", ".join(active_alarms) + "[/yellow]")
+        c.print("[yellow]note: a drift alarm was still active when monitoring stopped — " + escape(", ".join(active_alarms)) + "[/yellow]")
         if fail_on_drift:
             return 1
     c.print()
@@ -1236,7 +1370,7 @@ def run_speed_command(
         return 0 if measurement.success else 1
     console().print(speed_panel(measurement))
     if not measurement.success:
-        console().print(f"[dim]target: {measurement.target}[/dim]")
+        console().print(f"[dim]target: {escape(measurement.target)}[/dim]")
         return 1
     return 0
 
@@ -1246,7 +1380,7 @@ def run_speed_command(
 # ---------------------------------------------------------------------------
 
 
-def run_tui_command() -> int:
+def run_tui_command(config: NetScopeConfig | None = None) -> int:
     """Runs the `tui` command: the Textual dashboard. The import is
     lazy so `pip install netscope` (without the `tui` extra) never
     breaks, and a missing textual produces an actionable message.
@@ -1258,10 +1392,12 @@ def run_tui_command() -> int:
     try:
         from netscope.ui.tui.app import NetScopeTUI
     except ImportError as exc:
-        console().print("[red]The TUI requires the 'tui' extra:[/red] pip install netscope[tui]")
-        console().print(f"[dim]({exc})[/dim]")
+        # escape(): "[tui]" is a lowercase bracket pair, which Rich would
+        # otherwise swallow as a style tag and print "pip install netscope".
+        console().print(f"[red]The TUI requires the 'tui' extra:[/red] {escape('pip install netscope[tui]')}")
+        console().print(f"[dim]({escape(str(exc))})[/dim]")
         return 1
-    NetScopeTUI(config=load_config()).run()
+    NetScopeTUI(config=config if config is not None else load_config()).run()
     return 0
 
 
@@ -1284,27 +1420,9 @@ def run_completions_command(shell: str) -> int:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    parser = build_arg_parser()
-    args = parser.parse_args()
-    command = args.command or "diagnose"
-
-    # Completion scripts are pure static text: print them before any
-    # logging setup, config read or container build -- none of that
-    # belongs in a tab-completion pipeline.
-    if command == "completions":
-        raise SystemExit(run_completions_command(args.shell))
-
-    configure_logging(verbose=args.verbose)
-    config = load_config()
-
-    # The TUI builds its own container lazily (inside its worker loop),
-    # so `netscope tui` never opens a SQLite file it doesn't need.
-    if command == "tui":
-        raise SystemExit(run_tui_command())
-
-    container = build_container(config=config)
-
+def _dispatch(command: str, args: argparse.Namespace, parser: argparse.ArgumentParser, container: Container, config: NetScopeConfig) -> int:
+    """Run one subcommand and return its exit code (main() owns the
+    process-level concerns: config, container, Ctrl+C)."""
     if command == "diagnose":
         exit_code = run_diagnose_command(
             container,
@@ -1317,7 +1435,7 @@ def main() -> None:
             checks = parse_checks(args.checks)
         except ValueError as exc:
             parser.error(str(exc))
-            return  # pragma: no cover -- parser.error() already exits
+            return 2  # pragma: no cover -- parser.error() already exits
         exit_code = run_check_command(container, args.target, checks, json_output=args.json)
     elif command == "route":
         exit_code = run_route_command(
@@ -1355,6 +1473,14 @@ def main() -> None:
             drift_every=args.drift_every,
             fail_on_drift=args.fail_on_drift,
         )
+    elif command == "prune":
+        exit_code = run_prune_command(
+            container,
+            older_than_days=args.older_than,
+            dry_run=args.dry_run,
+            vacuum=args.vacuum,
+            json_output=args.json,
+        )
     elif command == "speed":
         exit_code = run_speed_command(
             container,
@@ -1370,7 +1496,7 @@ def main() -> None:
                 checks = parse_checks(args.checks)
             except ValueError as exc:
                 parser.error(str(exc))
-                return  # pragma: no cover -- parser.error() already exits
+                return 2  # pragma: no cover -- parser.error() already exits
             exit_code = run_service_add_command(container, args.name, args.host, checks)
         elif sub == "list":
             exit_code = run_service_list_command(container, json_output=args.json)
@@ -1380,11 +1506,63 @@ def main() -> None:
             exit_code = run_service_check_command(container, args.name, json_output=args.json)
         else:  # pragma: no cover -- argparse rejects unknown subcommands itself
             parser.error(f"unrecognized service command: {sub}")
-            return
+            return 2
     else:  # pragma: no cover -- argparse rejects unknown commands itself
         parser.error(f"unrecognized command: {command}")
-        return
+        return 2
+    return exit_code
 
+
+def main() -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    command = args.command or "diagnose"
+
+    # Completion scripts are pure static text: print them before any
+    # logging setup, config read or container build -- none of that
+    # belongs in a tab-completion pipeline.
+    if command == "completions":
+        raise SystemExit(run_completions_command(args.shell))
+
+    configure_logging(verbose=args.verbose)
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        if command != "doctor":
+            console().print(f"[red]netscope: the configuration file cannot be used:[/red] {escape(str(exc))}")
+            console().print("[dim]fix the file (or run [bold]netscope doctor[/bold] for the full picture of the install)[/dim]")
+            raise SystemExit(2) from None
+        # The doctor names the broken file as a failure row; meanwhile it
+        # examines everything else on built-in defaults.
+        config = NetScopeConfig()
+
+    # The TUI builds its own container lazily (inside its worker loop),
+    # so `netscope tui` never opens a SQLite file it doesn't need.
+    if command == "tui":
+        raise SystemExit(run_tui_command(config))
+
+    try:
+        container = build_container(config=config)
+    except StorageUnavailableError as exc:
+        if command == "doctor":
+            # The doctor exists to diagnose a broken install -- including
+            # a broken database -- so it runs without storage and reports
+            # the failure as a row, instead of dying before it can speak.
+            raise SystemExit(
+                run_doctor_command(build_container(config=config, with_storage=False), config, json_output=args.json, database_error=str(exc))
+            ) from None
+        console().print(f"[red]netscope: the local measurement database cannot be opened:[/red] {escape(str(exc))}")
+        console().print("[dim]run [bold]netscope doctor[/bold] for a full diagnosis of the install[/dim]")
+        raise SystemExit(2) from None
+
+    try:
+        exit_code = _dispatch(command, args, parser, container, config)
+    except KeyboardInterrupt:
+        # Ctrl+C mid-round: end the half-printed line and exit with the
+        # shell's conventional 128 + SIGINT, not a traceback. (`monitor`
+        # catches its own interrupt to print its summary first.)
+        console().print()
+        raise SystemExit(130) from None
     raise SystemExit(exit_code)
 
 

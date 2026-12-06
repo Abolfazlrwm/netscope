@@ -55,6 +55,14 @@ from netscope.ui.cli import (
 )
 
 
+def _flat(text: str) -> str:
+    """Console output with Rich's line wrapping undone: long messages wrap
+    at the terminal width (80 columns on CI runners, wherever a long temp
+    path happens to push the break), so content assertions compare
+    whitespace-normalized text."""
+    return " ".join(text.split())
+
+
 def _contains_word(text: str, needle: str) -> bool:
     """Word-boundary containment for host assertions.
 
@@ -1630,3 +1638,208 @@ def test_doctor_command_does_not_reimplement_the_inspection():
     assert "socket." not in source
     assert "tomllib" not in source
     assert "PRAGMA" not in source
+
+
+# ---------------------------------------------------------------------------
+# v0.24: untrusted text is printed verbatim, never interpreted as Rich markup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["x[/]", "office [vpn]", "[b]loud[/b]", "[link=x]y[/link]"])
+def test_service_names_that_look_like_markup_round_trip_verbatim(tmp_path, capsys, name):
+    """A service name is user text. Before v0.24 a name like 'x[/]'
+    crashed `service add` -- and then bricked `service list` and
+    `service remove` for good, since every render raised MarkupError --
+    while 'office [vpn]' silently lost its '[vpn]' to the style parser."""
+    container, _probes = _service_container(tmp_path)
+    assert run_service_add_command(container, name, "vpn.example.net", {ProbeType.ICMP}) == 0
+    assert name in capsys.readouterr().out
+    assert run_service_list_command(container) == 0
+    assert name in capsys.readouterr().out
+    assert run_service_remove_command(container, name) == 0
+    assert name in capsys.readouterr().out
+
+
+def test_measurement_text_that_looks_like_markup_is_printed_verbatim(capsys):
+    from netscope.ui.render import console, measurements_table
+
+    measurement = RawMeasurement(probe_type=ProbeType.HTTP, target="t[/]x", success=False, error="boom [/red] [b]x[/b]")
+    console().print(measurements_table([measurement], title="Checks against t[/]x"))
+    out = capsys.readouterr().out
+    assert out.count("t[/]x") == 2  # the title and the target cell
+    assert "boom [/red] [b]x[/b]" in out
+
+
+def test_route_hostnames_from_reverse_dns_are_never_markup(capsys):
+    """Whoever controls a hop's address block controls its PTR record --
+    that text must not be able to style, hide or hyperlink anything."""
+    from netscope.ui.render import console, route_table
+
+    hops = [RouteHop(ttl=1, address="192.0.2.1", hostname="[link=x]bank[/link]", avg_rtt_ms=1.0, packet_loss_pct=0.0)]
+    console().print(route_table(hops))
+    assert "[link=x]bank[/link]" in capsys.readouterr().out
+
+
+def test_tui_hint_keeps_the_extra_name_in_brackets(capsys, monkeypatch):
+    """`pip install netscope[tui]` used to print as `pip install netscope`:
+    Rich swallowed the lowercase `[tui]` as a style tag."""
+    import builtins
+
+    from netscope.ui.cli import run_tui_command
+
+    real_import = builtins.__import__
+
+    def no_textual(name, *args, **kwargs):
+        if name.startswith("netscope.ui.tui"):
+            raise ImportError("No module named 'textual'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_textual)
+    assert run_tui_command() == 1
+    assert "pip install netscope[tui]" in _flat(capsys.readouterr().out)
+
+
+# ---------------------------------------------------------------------------
+# v0.24: an unusable database is a clean error -- and the doctor still runs
+# ---------------------------------------------------------------------------
+
+
+def _patch_main_ambient(monkeypatch, *, storage_error: str):
+    """main() with no real config file, no real database, no real gateway
+    or socket probing: build_container refuses storage like a corrupt or
+    future-schema file would, and hands back an offline container when
+    asked to run without storage."""
+    import netscope.app.doctor as doctor_module
+    import netscope.ui.cli as cli_module
+    from netscope.app.container import StorageUnavailableError
+
+    def fake_build_container(*, config=None, with_storage=True, **kwargs):
+        if with_storage:
+            raise StorageUnavailableError(storage_error)
+        return Container(probe_registry=ProbeRegistry(probes={}))
+
+    monkeypatch.setattr(cli_module, "load_config", lambda: NetScopeConfig())
+    monkeypatch.setattr(cli_module, "build_container", fake_build_container)
+    monkeypatch.setattr(doctor_module, "resolve_gateway", lambda *a, **k: None)
+    monkeypatch.setattr(doctor_module, "_default_raw_icmp_test", lambda: True)
+
+
+def test_an_unusable_database_is_a_clean_error_for_ordinary_commands(monkeypatch, capsys):
+    from netscope.ui.cli import main
+
+    _patch_main_ambient(monkeypatch, storage_error="cannot initialize /x/netscope.db: file is not a database")
+    monkeypatch.setattr("sys.argv", ["netscope", "history"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 2
+    out = _flat(capsys.readouterr().out)
+    assert "file is not a database" in out and "netscope doctor" in out
+
+
+def test_the_doctor_still_runs_and_reports_an_unusable_database(monkeypatch, capsys):
+    from netscope.ui.cli import main
+
+    _patch_main_ambient(monkeypatch, storage_error="the database was written by a newer netscope (schema v9)")
+    monkeypatch.setattr("sys.argv", ["netscope", "doctor", "--json"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 1  # the install cannot do its job
+    payload = json.loads(capsys.readouterr().out)
+    database = next(check for check in payload["checks"] if check["name"] == "database")
+    assert database["status"] == "fail" and "schema v9" in database["detail"]
+
+
+# ---------------------------------------------------------------------------
+# v0.24: numeric arguments are validated by the parser, not by a traceback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["history", "--limit", "0"],
+        ["history", "--limit", "-3"],
+        ["drift", "example.com", "--days", "0"],
+        ["report", "--days", "0"],
+        ["monitor", "--interval", "-1"],
+        ["monitor", "--interval", "0"],
+        ["monitor", "--interval", "nan"],
+        ["monitor", "--rounds", "-1"],
+        ["monitor", "--drift-every", "-2"],
+        ["speed", "--seconds", "0"],
+        ["speed", "--seconds", "inf"],
+    ],
+)
+def test_out_of_range_numbers_are_usage_errors(argv, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        build_arg_parser().parse_args(argv)
+    assert exit_info.value.code == 2
+    assert "must be" in capsys.readouterr().err
+
+
+def test_valid_numbers_still_parse():
+    args = build_arg_parser().parse_args(["monitor", "--interval", "2.5", "--rounds", "0", "--drift-every", "0"])
+    assert (args.interval, args.rounds, args.drift_every) == (2.5, 0, 0)
+
+
+def test_an_invalid_config_is_a_clean_error_for_ordinary_commands(monkeypatch, capsys, tmp_path):
+    import netscope.ui.cli as cli_module
+    from netscope.app.config import ConfigError
+    from netscope.ui.cli import main
+
+    def broken_config():
+        raise ConfigError(tmp_path / "config.toml", ['bandwidth_seconds must be a positive number (got "fast")'])
+
+    monkeypatch.setattr(cli_module, "load_config", broken_config)
+    monkeypatch.setattr("sys.argv", ["netscope", "speed"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 2
+    assert "bandwidth_seconds must be a positive number" in _flat(capsys.readouterr().out)
+
+
+def test_report_to_a_missing_directory_is_a_clean_error(tmp_path, capsys):
+    from netscope.ui.cli import run_report_command
+
+    repo = MeasurementRepository.open(":memory:")
+    container, _probes = _fake_container(measurement_repository=repo)
+    code = run_report_command(container, out=str(tmp_path / "missing" / "week.md"))
+    assert code == 1
+    assert "cannot write" in _flat(capsys.readouterr().out)
+
+
+def test_ctrl_c_mid_command_exits_130_without_a_traceback(monkeypatch, capsys):
+    import netscope.ui.cli as cli_module
+    from netscope.ui.cli import main
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_module, "load_config", lambda: NetScopeConfig())
+    monkeypatch.setattr(cli_module, "build_container", lambda **kwargs: Container(probe_registry=ProbeRegistry(probes={})))
+    monkeypatch.setattr(cli_module, "run_diagnose_command", interrupted)
+    monkeypatch.setattr("sys.argv", ["netscope", "diagnose"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 130
+
+
+def test_monitor_keeps_running_when_the_log_cannot_be_written(capsys):
+    """v0.24: record_measurements sat outside the monitor's "one bad round
+    must not kill the monitor" guard, so a locked or full database ended
+    the whole loop with a traceback."""
+
+    class _UnwritableLog:
+        def save(self, measurement):
+            raise RuntimeError("database is locked")
+
+    def round_runner(_container, _config, _gateway):
+        measurement = RawMeasurement(probe_type=ProbeType.ICMP, target="1.1.1.1", success=True, latency_ms=9.0)
+        return [measurement], ExperienceEvent(timestamp=datetime.now(UTC), score=95.0, level=ExperienceLevel.EXCELLENT), None
+
+    container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=_UnwritableLog())
+    code = run_monitor_command(container, NetScopeConfig(), interval=0.01, rounds=3, gateway=None, sleep=lambda s: None, round_runner=round_runner)
+    out = _flat(capsys.readouterr().out)
+    assert code == 0
+    assert out.count("measured, but not saved to the log") == 3
+    assert out.count("score  95.0") == 3 or out.count("score 95.0") == 3  # every round still shown

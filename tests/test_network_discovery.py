@@ -472,3 +472,26 @@ def test_existing_discover_method_still_returns_plain_network_snapshot_unchanged
 
     assert isinstance(result, NetworkSnapshot)
     assert not isinstance(result, NetworkContext)
+
+
+def test_windows_loopback_without_flags_is_recognized_by_its_addresses(monkeypatch):
+    """v0.24: psutil reports empty flags on Windows, so "Loopback
+    Pseudo-Interface 1" was treated as a real interface (and could be
+    picked as the network screen's "primary" one)."""
+    import netscope.adapters.discovery.network_discovery as module
+
+    fake_addrs = {
+        "Loopback Pseudo-Interface 1": [_FakeSnicAddr(socket.AF_INET, "127.0.0.1"), _FakeSnicAddr(socket.AF_INET6, "::1")],
+        "Wi-Fi": [_FakeSnicAddr(socket.AF_INET, "192.168.1.20"), _FakeSnicAddr(socket.AF_INET6, "fe80::1%12")],
+        "Mixed": [_FakeSnicAddr(socket.AF_INET, "127.0.0.1"), _FakeSnicAddr(socket.AF_INET, "10.0.0.5")],
+        "Disconnected": [],
+    }
+    fake_stats = {name: _FakeSnicStats(isup=True, flags="") for name in fake_addrs}
+    monkeypatch.setattr(module.psutil, "net_if_addrs", lambda: fake_addrs)
+    monkeypatch.setattr(module.psutil, "net_if_stats", lambda: fake_stats)
+
+    by_name = {i.name: i for i in PsutilNetworkDiscovery().discover().interfaces}
+    assert by_name["Loopback Pseudo-Interface 1"].is_loopback is True
+    assert by_name["Wi-Fi"].is_loopback is False  # a zone-suffixed link-local address parses fine
+    assert by_name["Mixed"].is_loopback is False
+    assert by_name["Disconnected"].is_loopback is False

@@ -181,3 +181,18 @@ dependencies.
 | TASK | Title | Goal | Scope | Shipped in |
 |---|---|---|---|---|
 | TASK-062 | The doctor | `netscope doctor` inspects the install itself — config (including silently-ignored keys), database schema era + integrity, gateway detection, ICMP capability, one DNS resolution through the wired probe, GeoIP file age — probes the house, never the road, exits 1 only when the install cannot do its job | `app/doctor.py` (new), `ui/cli.py`, the three completion scripts, the regenerated man page, `persistence/` schema + integrity readers | v0.22 |
+
+---
+
+## Phase N — The audit (added post-release, 2026-12)
+
+A full engineering pass over v0.23: every module read, every suspected defect
+reproduced against the real code before it was fixed, every fix pinned by a
+regression test (`adr-021`). The pipeline is now tested through the real probe
+adapters, the declared dependency floors are installed in CI, and three
+backward-compatible features ride along. Zero new runtime dependencies.
+
+| TASK | Title | Goal | Scope | Shipped in |
+|---|---|---|---|---|
+| TASK-064 | The audit | Fix what the probe-level fakes hid — `check` crashing on every real run, concurrent processes erasing each other's baselines, a corrupt mmdb or a markup-shaped name taking the CLI down, false DNS/TLS failures on Windows, a downgraded schema stamp — and add `prune`, TLS certificate-expiry evidence and `NETSCOPE_HOME` | every layer; `core/targets.py`, `core/tls.py`, `app/concurrency.py`, `app/paths.py`, `ui/output.py` (new); schema v5; the minimum-dependency CI job | v0.24 |
+

@@ -113,19 +113,34 @@ def _trailing_run(rounds: list[MonitoringRound]) -> tuple[Hypothesis | str, list
     return last_status, run
 
 
+_SEVERITY_RANK = {Severity.INFO: 0, Severity.WARNING: 1, Severity.CRITICAL: 2}
+
+
 def _union_evidence(existing: list[Evidence], new: list[Evidence]) -> list[Evidence]:
     """Evidence across the incident's lifetime, not just its start
-    (core/models.py's Incident docstring, TASK-009) -- appends only
-    genuinely new items, preserving order, without duplicating an
-    Evidence object already present. Never invents an item that isn't
-    already one of the canonical structured Evidence objects a real
-    Diagnosis carried.
+    (core/models.py's Incident docstring, TASK-009): every metric that
+    ever took part in the incident stays represented, in first-seen
+    order. Never invents an item that isn't already one of the canonical
+    structured Evidence objects a real Diagnosis carried.
+
+    One entry per metric (v0.24): the most severe observation of that
+    metric so far, the newest on a tie. Before, every round's Evidence
+    objects were appended -- they are always new objects, each pointing
+    at that round's RawMeasurement -- so a sustained incident in a
+    long-running `monitor` or TUI session grew by ~6 items per round
+    without bound, and each round's `item not in merged` check compared
+    against all of them: memory and CPU both grew with the incident's
+    age. Keeping each metric's worst observation preserves what the
+    union was for -- the incident's severity stays sticky at the worst
+    it ever was, and every implicated signal is still named -- at a
+    size bounded by the number of distinct metrics.
     """
-    merged = list(existing)
-    for item in new:
-        if item not in merged:
-            merged.append(item)
-    return merged
+    by_metric: dict[str, Evidence] = {}
+    for item in [*existing, *new]:
+        current = by_metric.get(item.metric)
+        if current is None or _SEVERITY_RANK[item.severity] >= _SEVERITY_RANK[current.severity]:
+            by_metric[item.metric] = item  # replacing a value keeps the metric's first-seen position
+    return list(by_metric.values())
 
 
 def _severity_from_evidence(evidence: list[Evidence]) -> Severity:

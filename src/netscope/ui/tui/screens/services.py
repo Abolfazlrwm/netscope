@@ -44,6 +44,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
+from rich.markup import escape
+from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -54,6 +56,8 @@ from textual.widgets import DataTable, Footer, Header, Input, RichLog
 
 from netscope.app.use_cases import check_target, save_service
 from netscope.core.models import SERVICE_CHECK_TYPES, ProbeType, RawMeasurement, Service
+from netscope.core.targets import host_of
+from netscope.core.tls import certificate_note
 
 if TYPE_CHECKING:
     from netscope.ui.tui.app import NetScopeTUI
@@ -101,6 +105,17 @@ class ServiceSaveFailed(Message):
 
     def __init__(self, detail: str) -> None:
         super().__init__()
+        self.detail = detail
+
+
+class CheckFailed(Message):
+    """An on-demand check could not run at all (as opposed to running and
+    reporting failed probes). Posted instead of letting the worker's
+    exception escape, which would take the whole dashboard down."""
+
+    def __init__(self, target: str, detail: str) -> None:
+        super().__init__()
+        self.target = target
         self.detail = detail
 
 
@@ -176,7 +191,7 @@ class ServicesScreen(Screen):
         log = self.query_one("#check_log", RichLog)
         tokens = text.split()
         if len(tokens) == 1:
-            log.write(f"[dim]checking {text}…[/dim]")
+            log.write(f"[dim]checking {escape(text)}…[/dim]")
             self._run_check_worker(text)
         else:
             # The host is the last word (hosts never contain spaces),
@@ -185,17 +200,21 @@ class ServicesScreen(Screen):
             # `netscope service add`, all five checks.
             host = tokens[-1]
             name = " ".join(tokens[:-1])
-            log.write(f"[dim]saving service '{name}' for {host}…[/dim]")
+            log.write(f"[dim]saving service '{escape(name)}' for {escape(host)}…[/dim]")
             self._run_save_worker(name, host)
 
     @work(thread=True, exclusive=True, group="check")
     def _run_check_worker(self, target: str) -> None:
         shell = cast("NetScopeTUI", self.app)
-        measurements, experience, _diagnosis = check_target(target, shell.container, SERVICE_CHECK_TYPES)
-        repo = shell.container.measurement_repository
-        if repo is not None:
-            for measurement in measurements:
-                repo.save(measurement)
+        try:
+            measurements, experience, _diagnosis = check_target(target, shell.container, SERVICE_CHECK_TYPES)
+            repo = shell.container.measurement_repository
+            if repo is not None:
+                for measurement in measurements:
+                    repo.save(measurement)
+        except Exception as exc:  # noqa: BLE001 -- a check that cannot run is reported, never fatal to the shell
+            self.post_message(CheckFailed(target=target, detail=f"{type(exc).__name__}: {exc}"))
+            return
         self.post_message(CheckDone(target=target, measurements=measurements, score=experience.score, level_value=experience.level.value))
 
     @work(thread=True, exclusive=True, group="save")
@@ -211,27 +230,32 @@ class ServicesScreen(Screen):
     def on_check_done(self, message: CheckDone) -> None:
         log = self.query_one("#check_log", RichLog)
         log.write(
-            f"[bold]{message.target}[/]: score [bold]{message.score:.0f}[/]/100 ({message.level_value}) · [dim]persisted where a log is wired[/]"
+            f"[bold]{escape(message.target)}[/]: score [bold]{message.score:.0f}[/]/100 ({message.level_value}) · [dim]persisted where a log is wired[/]"
         )
         for m in message.measurements:
             if m.success:
                 latency = f"{m.latency_ms:.1f} ms" if m.latency_ms is not None else ""
-                log.write(f"  [green]✓[/] {m.probe_type.value} {m.target} [dim]{latency}[/]")
+                days_left = m.extra.get("cert_days_left")
+                cert = f" · {certificate_note(days_left)}" if isinstance(days_left, int) and not isinstance(days_left, bool) else ""
+                log.write(f"  [green]✓[/] {m.probe_type.value} {escape(m.target)} [dim]{latency}{escape(cert)}[/]")
             else:
                 error = " ".join((m.error or "").split())[:60]
-                log.write(f"  [red]✗[/] {m.probe_type.value} {m.target} [dim]{error}[/]")
+                log.write(f"  [red]✗[/] {m.probe_type.value} {escape(m.target)} [dim]{escape(error)}[/]")
         self.action_reload()  # the board now includes the new target
+
+    def on_check_failed(self, message: CheckFailed) -> None:
+        self.query_one("#check_log", RichLog).write(f"[red]✗ could not check {escape(message.target)}:[/] [dim]{escape(message.detail)}[/]")
 
     def on_service_saved(self, message: ServiceSaved) -> None:
         log = self.query_one("#check_log", RichLog)
         if message.created:
-            log.write(f"[cyan]★[/] saved service [bold]{message.name}[/] [dim]— pinned on the board even before its first check[/]")
+            log.write(f"[cyan]★[/] saved service [bold]{escape(message.name)}[/] [dim]— pinned on the board even before its first check[/]")
         else:
-            log.write(f"[cyan]★[/] updated service [bold]{message.name}[/]")
+            log.write(f"[cyan]★[/] updated service [bold]{escape(message.name)}[/]")
         self.action_reload()
 
     def on_service_save_failed(self, message: ServiceSaveFailed) -> None:
-        self.query_one("#check_log", RichLog).write(f"[red]{message.detail}[/]")
+        self.query_one("#check_log", RichLog).write(f"[red]{escape(message.detail)}[/]")
 
     # ------------------------------------------------------------------
     # Rendering helpers (UI thread only)
@@ -241,14 +265,23 @@ class ServicesScreen(Screen):
         table = self.query_one("#services_table", DataTable)
         table.clear()
 
+        # One board row per host. Each probe records its own target shape
+        # -- ICMP/DNS the host, TCP/TLS `host:port`, HTTP a URL -- so the
+        # rows are folded onto a board key first (see _board_key), or a
+        # single checked host would split into three half-empty rows.
+        known_hosts = {host_of(svc.host) for svc in services}
+        known_hosts.update(m.target for m in rows if m.probe_type in (ProbeType.ICMP, ProbeType.DNS))
+        known_hosts.update(host_of(m.target) for m in rows if m.probe_type in (ProbeType.TCP, ProbeType.TLS))
+
         latest: dict[tuple[str, ProbeType], RawMeasurement] = {}
         last_seen: dict[str, RawMeasurement] = {}
         for m in rows:
-            if m.target not in last_seen or m.timestamp > last_seen[m.target].timestamp:
-                last_seen[m.target] = m
+            board_key = self._board_key(m, known_hosts)
+            if board_key not in last_seen or m.timestamp > last_seen[board_key].timestamp:
+                last_seen[board_key] = m
             if m.probe_type not in SERVICE_CHECK_TYPES:
                 continue  # bandwidth/traceroute rows are not service-check evidence
-            key = (m.target, m.probe_type)
+            key = (board_key, m.probe_type)
             current = latest.get(key)
             if current is None or m.timestamp > current.timestamp:
                 latest[key] = m
@@ -265,21 +298,35 @@ class ServicesScreen(Screen):
         # with the curated name as the label.
         covered_hosts: set[str] = set()
         for svc in services:
-            covered_hosts.add(svc.host)
-            seen = last_seen.get(svc.host)
+            service_key = host_of(svc.host)
+            covered_hosts.add(service_key)
+            seen = last_seen.get(service_key)
             seen_text = f"[dim]{seen.timestamp.strftime('%m-%d %H:%M')}[/]" if seen is not None else "[dim]never[/]"
-            cells = [self._status_cell(latest.get((svc.host, pt))) for pt in _CHECK_COLUMNS]
-            table.add_row(f"[cyan]★ {svc.name}[/] [dim]{svc.host}[/]", *cells, seen_text)
+            cells = [self._status_cell(latest.get((service_key, pt))) for pt in _CHECK_COLUMNS]
+            table.add_row(f"[cyan]★ {escape(svc.name)}[/] [dim]{escape(svc.host)}[/]", *cells, seen_text)
 
         for target in sorted(last_seen):
             if target in covered_hosts:
                 continue  # the pinned row above already shows this host
             cells = [self._status_cell(latest.get((target, pt))) for pt in _CHECK_COLUMNS]
             seen_stamp = last_seen[target].timestamp.strftime("%m-%d %H:%M")
-            table.add_row(target, *cells, f"[dim]{seen_stamp}[/]")
+            table.add_row(Text(target), *cells, f"[dim]{seen_stamp}[/]")
 
         if services:
             log.write("[dim]★ = saved service — add/remove with netscope service add / netscope service remove[/]")
+
+    @staticmethod
+    def _board_key(measurement: RawMeasurement, known_hosts: set[str]) -> str:
+        """The board row a measurement belongs to. `host:port` (TCP/TLS)
+        always folds onto its host; a URL (HTTP) folds onto its host only
+        when that host is on the board anyway -- a diagnose round's CDN URL
+        stays its own, recognizable row; everything else is its target."""
+        if measurement.probe_type in (ProbeType.TCP, ProbeType.TLS):
+            return host_of(measurement.target)
+        if measurement.probe_type is ProbeType.HTTP:
+            host = host_of(measurement.target)
+            return host if host in known_hosts else measurement.target
+        return measurement.target
 
     @staticmethod
     def _status_cell(measurement: RawMeasurement | None) -> str:

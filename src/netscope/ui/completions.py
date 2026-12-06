@@ -16,7 +16,7 @@ a completion fails the build instead of shipping half-finished tabs.
 
 The scripts know the full v0.22 surface:
 
-- diagnose check route history drift doctor monitor speed report service completions tui
+- diagnose check route history drift doctor monitor speed report prune service completions tui
 - the `service` sub-subcommands (add / list / remove / check)
 - every per-command option, `--version`, and the five --checks values
 """
@@ -64,7 +64,7 @@ _netscope() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     cmd="${COMP_WORDS[1]}"
 
-    local commands="diagnose check route history drift doctor monitor speed report service completions tui"
+    local commands="diagnose check route history drift doctor monitor speed report prune service completions tui"
     local service_commands="add list remove check"
     local checks="icmp dns tcp tls http"
 
@@ -111,6 +111,7 @@ _netscope() {
             monitor)     opts="--interval --rounds --gateway --drift-every --fail-on-drift --verbose" ;;
             speed)       opts="--url --seconds --json --verbose" ;;
             report)      opts="--days --target --out --html --csv --prometheus --json --verbose" ;;
+            prune)       opts="--older-than --dry-run --vacuum --json --verbose" ;;
             service)     opts="--checks --json --verbose" ;;
             completions) opts="--verbose" ;;
         esac
@@ -148,6 +149,7 @@ _netscope() {
         'monitor:run continuous measurement rounds with incident detection'
         'speed:measure download throughput (median Mbps over a sampling window)'
         'report:export a self-contained evidence report from the measurement log'
+        'prune:delete stored history older than N days (baselines and services are kept)'
         'service:manage the saved service list'
         'completions:print a shell completion script for netscope'
         'tui:launch the live terminal dashboard'
@@ -218,6 +220,14 @@ _netscope() {
                     _arguments \\
                         '--url[download URL to measure]:url:_urls' \\
                         '--seconds[measurement window in seconds]:seconds:' \\
+                        '--json[output machine-readable JSON instead of styled text]' \\
+                        '(-v --verbose)'{-v,--verbose}'[enable verbose (INFO-level) logging]'
+                    ;;
+                prune)
+                    _arguments \\
+                        '--older-than[delete history older than this many days]:days:' \\
+                        '--dry-run[only count what would be deleted]' \\
+                        '--vacuum[rebuild the database file to return freed space]' \\
                         '--json[output machine-readable JSON instead of styled text]' \\
                         '(-v --verbose)'{-v,--verbose}'[enable verbose (INFO-level) logging]'
                     ;;
@@ -304,6 +314,7 @@ complete -c netscope -n "__fish_use_subcommand" -a "doctor" -d "inspect the inst
 complete -c netscope -n "__fish_use_subcommand" -a "monitor" -d "run continuous measurement rounds with incident detection"
 complete -c netscope -n "__fish_use_subcommand" -a "speed" -d "measure download throughput (median Mbps over a sampling window)"
 complete -c netscope -n "__fish_use_subcommand" -a "report" -d "export a self-contained evidence report from the measurement log"
+complete -c netscope -n "__fish_use_subcommand" -a "prune" -d "delete stored history older than N days (baselines and services are kept)"
 complete -c netscope -n "__fish_use_subcommand" -a "service" -d "manage the saved service list"
 complete -c netscope -n "__fish_use_subcommand" -a "completions" -d "print a shell completion script for netscope"
 complete -c netscope -n "__fish_use_subcommand" -a "tui" -d "launch the live terminal dashboard"
@@ -346,6 +357,10 @@ complete -c netscope -n "__fish_seen_subcommand_from report" -l html -d "write a
 complete -c netscope -n "__fish_seen_subcommand_from report" -l csv -d "write the evidence table as CSV to a file" -rF
 complete -c netscope -n "__fish_seen_subcommand_from report" -l prometheus -d "write Prometheus text exposition metrics to a file" -rF
 complete -c netscope -n "__fish_seen_subcommand_from report" -l json -d "output machine-readable JSON instead of markdown"
+complete -c netscope -n "__fish_seen_subcommand_from prune" -l older-than -d "delete history older than this many days" -x
+complete -c netscope -n "__fish_seen_subcommand_from prune" -l dry-run -d "only count what would be deleted"
+complete -c netscope -n "__fish_seen_subcommand_from prune" -l vacuum -d "rebuild the database file to return freed space"
+complete -c netscope -n "__fish_seen_subcommand_from prune" -l json -d "output machine-readable JSON instead of styled text"
 complete -c netscope -n "__fish_seen_subcommand_from completions" -a "bash" -d "bash completion script"
 complete -c netscope -n "__fish_seen_subcommand_from completions" -a "zsh" -d "zsh completion script"
 complete -c netscope -n "__fish_seen_subcommand_from completions" -a "fish" -d "fish completion script"

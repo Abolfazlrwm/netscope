@@ -194,5 +194,26 @@ class RouteRepository:
                 for row in rows
             ]
 
+    # -- retention (v0.24) ---------------------------------------------
+
+    def count_older_than(self, cutoff: datetime) -> int:
+        """How many route snapshots were taken strictly before `cutoff`."""
+        with self._lock:
+            (count,) = self._conn.execute("SELECT COUNT(*) FROM route_snapshots WHERE timestamp < ?", (cutoff.isoformat(),)).fetchone()
+            return int(count)
+
+    def delete_older_than(self, cutoff: datetime) -> int:
+        """Delete every route snapshot taken strictly before `cutoff` and
+        its hops, in one transaction (hops first: they reference their
+        snapshot); return how many snapshots went."""
+        stamp = cutoff.isoformat()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM route_hops WHERE route_snapshot_id IN (SELECT id FROM route_snapshots WHERE timestamp < ?)",
+                (stamp,),
+            )
+            cur = self._conn.execute("DELETE FROM route_snapshots WHERE timestamp < ?", (stamp,))
+            return cur.rowcount
+
     def close(self) -> None:
         self._conn.close()

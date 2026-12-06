@@ -649,6 +649,11 @@ class _FakeSSLContext:
         self._wrap_raises = wrap_raises
         self._tls_socket = tls_socket if tls_socket is not None else _FakeTLSSocket()
         self.wrapped_with = None
+        self.verify_locations: list[str] = []
+
+    def load_verify_locations(self, cafile=None, capath=None, cadata=None):
+        # v0.24: the probe adds the certifi bundle on top of the system store.
+        self.verify_locations.append(cafile)
 
     def wrap_socket(self, sock, server_hostname=None):
         self.wrapped_with = (sock, server_hostname)

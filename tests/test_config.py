@@ -7,7 +7,9 @@ never touches ~/.netscope/config.toml.
 
 from __future__ import annotations
 
-from netscope.app.config import NetScopeConfig, load_config
+import pytest
+
+from netscope.app.config import _KNOWN_FIELDS, _VALIDATORS, ConfigError, NetScopeConfig, load_config, validate_config_data
 
 # ---------------------------------------------------------------------------
 # Zero required configuration
@@ -144,3 +146,61 @@ def test_asn_db_path_loads_from_toml(tmp_path):
     config = load_config(config_file)
 
     assert config.asn_db_path == "/opt/databases/GeoLite2-ASN.mmdb"
+
+
+# ---------------------------------------------------------------------------
+# v0.24: known keys are validated -- every problem named at once
+# ---------------------------------------------------------------------------
+
+
+def _write(tmp_path, text):
+    path = tmp_path / "config.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("toml", "fragment"),
+    [
+        ('bandwidth_seconds = "fast"', "bandwidth_seconds must be a positive number"),
+        ("bandwidth_seconds = 0", "bandwidth_seconds must be a positive number"),
+        ("bandwidth_seconds = true", "bandwidth_seconds must be a positive number"),  # TOML booleans are not numbers
+        ("gateway = 192", "gateway must be a non-empty string"),
+        ('public_dns_target = "   "', "public_dns_target must be a non-empty string"),
+        ('home_ip = "my house"', "home_ip must be an IP address"),
+        ("home_latitude = 120.0\nhome_longitude = 10.0", "home_latitude must be a number between -90 and 90"),
+        ("home_latitude = 10.0\nhome_longitude = -200", "home_longitude must be a number between -180 and 180"),
+        ("home_latitude = 51.5", "must be set together"),
+    ],
+)
+def test_invalid_values_raise_config_error_naming_the_key(tmp_path, toml, fragment):
+    with pytest.raises(ConfigError) as caught:
+        load_config(_write(tmp_path, toml))
+    assert fragment in str(caught.value)
+
+
+def test_every_problem_is_reported_in_one_pass(tmp_path):
+    with pytest.raises(ConfigError) as caught:
+        load_config(_write(tmp_path, 'bandwidth_seconds = "x"\nhome_ip = "nope"\n'))
+    assert len(caught.value.problems) == 2
+
+
+def test_unparsable_toml_is_a_config_error_not_a_traceback(tmp_path):
+    with pytest.raises(ConfigError, match="not valid TOML"):
+        load_config(_write(tmp_path, "gateway = [unclosed\n"))
+
+
+def test_valid_values_are_normalized(tmp_path):
+    config = load_config(_write(tmp_path, 'gateway = "  192.168.1.1  "\nbandwidth_seconds = 10\nhome_latitude = 35\nhome_longitude = 51\n'))
+    assert config.gateway == "192.168.1.1"
+    assert config.bandwidth_seconds == 10.0 and isinstance(config.bandwidth_seconds, float)
+    assert isinstance(config.home_latitude, float) and isinstance(config.home_longitude, float)
+
+
+def test_unknown_keys_are_still_ignored_not_rejected():
+    assert validate_config_data({"gatway": "typo, named by the doctor"}) == []
+
+
+def test_every_config_field_has_a_validator():
+    """A new NetScopeConfig field must not ship unvalidated."""
+    assert set(_VALIDATORS) == set(_KNOWN_FIELDS) == set(NetScopeConfig.__dataclass_fields__)

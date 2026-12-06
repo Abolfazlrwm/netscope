@@ -827,6 +827,23 @@ def evidence_report_html(report: EvidenceReport) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Spreadsheets execute a cell that starts with one of these characters as
+# a formula ("CSV injection", OWASP). Text cells in NetScope's CSVs carry
+# user input (targets, service names) and network-derived text (error
+# messages, GeoLite2 names), and these files exist to be opened in a
+# spreadsheet and attached to an ISP ticket -- so any such text cell is
+# prefixed with an apostrophe, which spreadsheets display as plain text.
+# Numeric cells are never touched (a negative number is data, not code).
+_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_text(value: str) -> str:
+    """A text cell that a spreadsheet will show, never evaluate (v0.24)."""
+    if value and value.startswith(_FORMULA_TRIGGERS):
+        return "'" + value
+    return value
+
+
 _HISTORY_CSV_COLUMNS = [
     "round_timestamp",
     "round_score",
@@ -873,13 +890,13 @@ def history_rounds_csv(rounds: list[HistoryRound]) -> str:
                     level,
                     m.timestamp.isoformat(),
                     m.probe_type.value,
-                    m.target,
+                    csv_text(m.target),
                     "true" if m.success else "false",
                     m.latency_ms,
                     m.packet_loss_pct,
                     m.jitter_ms,
                     m.error_type.value if m.error_type is not None else "",
-                    m.error or "",
+                    csv_text(m.error or ""),
                 ]
             )
     return buf.getvalue()
@@ -939,21 +956,21 @@ def evidence_report_csv(report: EvidenceReport) -> str:
             number = asn.get("asn")
             writer.writerow(
                 [
-                    row.target,
+                    csv_text(row.target),
                     row.timestamp.isoformat(),
                     row.probe_type.value,
                     "true" if row.success else "false",
                     row.latency_ms,
                     row.packet_loss_pct,
                     row.jitter_ms,
-                    row.verdict or "",
+                    csv_text(row.verdict or ""),
                     row.error_type.value if row.error_type is not None else "",
-                    row.error or "",
-                    geo.get("city") or "",
-                    geo.get("country") or "",
+                    csv_text(row.error or ""),
+                    csv_text(geo.get("city") or ""),
+                    csv_text(geo.get("country") or ""),
                     distance if isinstance(distance, (int, float)) else "",
                     number if isinstance(number, int) else "",
-                    asn.get("organization") or "",
+                    csv_text(asn.get("organization") or ""),
                 ]
             )
     return buf.getvalue()

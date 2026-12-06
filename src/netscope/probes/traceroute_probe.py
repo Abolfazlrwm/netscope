@@ -84,13 +84,15 @@ def traceroute(host: str, **options: Any) -> RawMeasurement:
             error_type=ProbeErrorType.PERMISSION_DENIED,
         )
     except Exception as exc:  # noqa: BLE001
+        name_lookup_error = getattr(icmplib.exceptions, "NameLookupError", None)
+        is_name_failure = isinstance(exc, UnicodeError) or (name_lookup_error is not None and isinstance(exc, name_lookup_error))
         return RawMeasurement(
             probe_type=ProbeType.TRACEROUTE,
             target=host,
             timestamp=utcnow(),
             success=False,
-            error=str(exc),
-            error_type=ProbeErrorType.UNKNOWN,
+            error=f"could not resolve {host!r}: {exc}" if is_name_failure else str(exc),
+            error_type=ProbeErrorType.DNS_FAILURE if is_name_failure else ProbeErrorType.UNKNOWN,
         )
 
     route_hops = [

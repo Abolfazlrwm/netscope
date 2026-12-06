@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
+from rich.markup import escape
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -43,9 +44,10 @@ if TYPE_CHECKING:
 class HistoryLoaded(Message):
     """One log read, posted from the worker thread to the UI thread."""
 
-    def __init__(self, rounds: list[HistoryRound]) -> None:
+    def __init__(self, rounds: list[HistoryRound], error: str | None = None) -> None:
         super().__init__()
         self.rounds = rounds
+        self.error = error
 
 
 class HistoryScreen(Screen):
@@ -100,11 +102,20 @@ class HistoryScreen(Screen):
     @work(thread=True, exclusive=True, group="history")
     def _run_history_worker(self) -> None:
         shell = cast("NetScopeTUI", self.app)
-        rounds = recent_rounds(shell.container, limit=25)
+        try:
+            rounds = recent_rounds(shell.container, limit=25)
+        except Exception as exc:  # noqa: BLE001 -- an unreadable log is reported, never fatal to the shell
+            self.post_message(HistoryLoaded(rounds=[], error=f"{type(exc).__name__}: {exc}"))
+            return
         self.post_message(HistoryLoaded(rounds=rounds))
 
     def on_history_loaded(self, message: HistoryLoaded) -> None:
         self._rounds = message.rounds
+        if message.error is not None:
+            # Never let a failed read masquerade as "no rounds recorded yet".
+            self.query_one("#rounds_table", DataTable).clear()
+            self.query_one("#history_status", Static).update(f"[red]the log could not be read:[/] [dim]{escape(message.error)} · r retries[/]")
+            return
         self._fill_table()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
@@ -165,7 +176,7 @@ class HistoryScreen(Screen):
         for m in round_.measurements:
             if m.success:
                 latency = f"{m.latency_ms:.1f} ms" if m.latency_ms is not None else ""
-                log.write(f"  [green]✓[/] {m.probe_type.value} {m.target} [dim]{latency}[/]")
+                log.write(f"  [green]✓[/] {m.probe_type.value} {escape(m.target)} [dim]{latency}[/]")
             else:
                 error = " ".join((m.error or "").split())[:60]
-                log.write(f"  [red]✗[/] {m.probe_type.value} {m.target} [dim]{error}[/]")
+                log.write(f"  [red]✗[/] {m.probe_type.value} {escape(m.target)} [dim]{escape(error)}[/]")

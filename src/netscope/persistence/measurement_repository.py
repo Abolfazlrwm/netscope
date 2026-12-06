@@ -257,8 +257,23 @@ class MeasurementRepository:
         v0.5's evidence report walks the window as one range query per
         target instead of one unbounded scan of the whole log; this is
         the target list that makes that possible."""
+        # A loose index scan (v0.24): hop from each target straight to the
+        # next one through idx_measurements_target_time -- O(targets x log
+        # rows) -- instead of reading every index entry for DISTINCT,
+        # which cost ~220 ms on a million-row log. Same result, same order.
         with self._lock:
-            cur = self._conn.execute("SELECT DISTINCT target FROM measurements ORDER BY target ASC")
+            cur = self._conn.execute(
+                """
+                WITH RECURSIVE distinct_targets(target) AS (
+                    SELECT MIN(target) FROM measurements
+                    UNION ALL
+                    SELECT (SELECT MIN(target) FROM measurements WHERE target > distinct_targets.target)
+                    FROM distinct_targets
+                    WHERE distinct_targets.target IS NOT NULL
+                )
+                SELECT target FROM distinct_targets WHERE target IS NOT NULL
+                """
+            )
             return [row[0] for row in cur.fetchall()]
 
     def schema_version(self) -> int:
@@ -279,6 +294,40 @@ class MeasurementRepository:
         with self._lock:
             row = self._conn.execute("PRAGMA quick_check").fetchone()
             return row[0] if row is not None else "no result"
+
+    # -- retention (v0.24) ---------------------------------------------
+
+    def count_older_than(self, cutoff: datetime) -> int:
+        """How many measurements were taken strictly before `cutoff`."""
+        with self._lock:
+            (count,) = self._conn.execute("SELECT COUNT(*) FROM measurements WHERE timestamp < ?", (cutoff.isoformat(),)).fetchone()
+            return int(count)
+
+    def delete_older_than(self, cutoff: datetime) -> int:
+        """Delete every measurement taken strictly before `cutoff`, in one
+        transaction; return how many rows went. Nothing else is touched --
+        the learned baselines live in their own tables and stay intact."""
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM measurements WHERE timestamp < ?", (cutoff.isoformat(),))
+            return cur.rowcount
+
+    def storage_bytes(self) -> int:
+        """The database's size as SQLite accounts for it (pages x page
+        size) -- what VACUUM can shrink."""
+        with self._lock:
+            (pages,) = self._conn.execute("PRAGMA page_count").fetchone()
+            (page_size,) = self._conn.execute("PRAGMA page_size").fetchone()
+            return int(pages) * int(page_size)
+
+    def vacuum(self) -> None:
+        """Rebuild the file to hand freed pages back to the filesystem, then
+        truncate the write-ahead log. Deleting rows only marks pages free;
+        this is what makes a prune shrink the file on disk. Takes a while
+        and temporarily needs free space about the size of the database."""
+        with self._lock:
+            self._conn.commit()  # VACUUM cannot run inside a transaction
+            self._conn.execute("VACUUM")
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def close(self) -> None:
         self._conn.close()

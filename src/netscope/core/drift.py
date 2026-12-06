@@ -315,16 +315,15 @@ def _both_conditions_verdict(
         )
     change_abs = recent - older
     change_pct = _relative_change(older, recent)
-    degrading = (
-        (change_abs >= min_abs and change_pct is not None and change_pct >= min_pct)
-        if worse_when_higher
-        else (change_abs <= -min_abs and change_pct is not None and change_pct <= -min_pct)
-    )
-    improving = (
-        (change_abs <= -min_abs and change_pct is not None and change_pct <= -min_pct)
-        if worse_when_higher
-        else (change_abs >= min_abs and change_pct is not None and change_pct >= min_pct)
-    )
+    # A rise from an older median of exactly zero has no percentage --
+    # it is unbounded growth, and it clears any relative bar (v0.24).
+    # Before, `change_pct is None` vetoed the verdict, so LAN jitter
+    # going from 0.0 ms to 20 ms read as "stable". A fall needs a real
+    # percentage: nothing falls below a zero median of non-negative data.
+    rose = change_abs >= min_abs and (change_pct >= min_pct if change_pct is not None else older == 0.0)
+    fell = change_abs <= -min_abs and change_pct is not None and change_pct <= -min_pct
+    degrading = rose if worse_when_higher else fell
+    improving = fell if worse_when_higher else rose
     if degrading:
         verdict = DRIFT_DEGRADING
         phrase = "the recent window is consistently worse than the one before it"

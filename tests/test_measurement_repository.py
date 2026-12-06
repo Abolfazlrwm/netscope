@@ -637,3 +637,19 @@ def test_history_query_uses_parameterized_sql_not_string_interpolation():
     assert 'f"SELECT' not in source
     assert "query.format(" not in source
     assert "% (" not in source
+
+
+# ---------------------------------------------------------------------------
+# v0.24: targets() walks the index target by target (loose index scan)
+# ---------------------------------------------------------------------------
+
+
+def test_targets_loose_scan_returns_every_distinct_target_sorted():
+    repo = MeasurementRepository.open(":memory:")
+    for target in ["b.example", "a.example", "https://c.example/", "b.example", "a.example", "192.0.2.1"]:
+        repo.save(RawMeasurement(probe_type=ProbeType.ICMP, target=target, success=True, latency_ms=1.0))
+    assert repo.targets() == sorted({"b.example", "a.example", "https://c.example/", "192.0.2.1"})
+
+
+def test_targets_of_an_empty_log_is_empty():
+    assert MeasurementRepository.open(":memory:").targets() == []

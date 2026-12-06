@@ -28,6 +28,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, cast
 
+from rich.markup import escape
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -127,7 +129,7 @@ class DashboardScreen(Screen):
 
         shell = cast("NetScopeTUI", self.app)
         self._log_line(
-            f"[dim]every {shell.interval:g}s · gateway: {shell.gateway or 'not detected'} · keys: d dashboard · r round now · q quit[/dim]"
+            f"[dim]every {shell.interval:g}s · gateway: {escape(shell.gateway or 'not detected')} · keys: d dashboard · r round now · q quit[/dim]"
         )
 
         for early in self._early_lines:
@@ -211,15 +213,17 @@ class DashboardScreen(Screen):
                 error_type = m.error_type.value if m.error_type is not None else "failed"
                 status = f"[red]✗ {error_type}[/]"
                 detail = " ".join((m.error or "").split())[:48]
+            # Target, place and detail are user/network text: Text() cells
+            # are shown verbatim, never parsed as markup.
             table.add_row(
                 m.probe_type.value,
-                m.target,
-                self._where_cell(m),
+                Text(m.target),
+                Text(self._where_cell(m)),
                 status,
                 f"{m.latency_ms:.1f} ms" if m.latency_ms is not None else "—",
                 f"{m.packet_loss_pct:.0f}%" if m.packet_loss_pct is not None else "—",
                 f"{m.jitter_ms:.1f} ms" if m.jitter_ms is not None else "—",
-                detail,
+                Text(detail),
             )
 
     def _where_cell(self, m: RawMeasurement) -> str:
@@ -275,8 +279,8 @@ class DashboardScreen(Screen):
         for iface in snapshot.interfaces:
             if iface.is_loopback:
                 continue
-            addrs = ", ".join(iface.addresses[:2]) or "—"
-            lines.append(f"  {'●' if iface.is_up else '○'} {iface.name} [dim]({iface.network_type.value})[/] {addrs}")
+            addrs = escape(", ".join(iface.addresses[:2]) or "—")
+            lines.append(f"  {'●' if iface.is_up else '○'} {escape(iface.name)} [dim]({iface.network_type.value})[/] {addrs}")
         body = "\n".join(lines[:8])
         return body if len(lines) > 1 else "[bold]Network interfaces[/]\n[dim]no non-loopback interfaces[/]"
 

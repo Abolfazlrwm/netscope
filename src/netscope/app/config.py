@@ -49,11 +49,19 @@ does not expand into.
 
 from __future__ import annotations
 
+import ipaddress
+import math
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 
-DEFAULT_CONFIG_PATH = Path.home() / ".netscope" / "config.toml"
+from netscope.app import paths
+
+# The config file inside the data directory -- ~/.netscope unless the
+# NETSCOPE_HOME environment variable moves it (app/paths.py, v0.24).
+DEFAULT_CONFIG_PATH = paths.config_path()
 
 # The only NetScopeConfig fields load_config() will accept from a TOML
 # file -- an unrecognized key is ignored (see load_config's docstring)
@@ -123,6 +131,109 @@ class NetScopeConfig:
     asn_db_path: str | None = None
 
 
+class ConfigError(ValueError):
+    """config.toml exists but cannot be used: unreadable, not valid TOML,
+    or a recognized key holding a value of the wrong type or range.
+
+    `problems` lists every issue found, so the user fixes the file in one
+    pass instead of one error per run. Raised by `load_config`; the CLI
+    prints it as one clean message (exit 2), and `netscope doctor` reports
+    it as a failure row while running on built-in defaults (v0.24)."""
+
+    def __init__(self, path: Path, problems: list[str]) -> None:
+        super().__init__(f"{path}: " + "; ".join(problems))
+        self.path = path
+        self.problems = list(problems)
+
+
+def _is_number(value: object) -> TypeGuard[int | float]:
+    # bool is an int subclass in Python, and TOML `true` must never pass
+    # for a number of seconds or a latitude.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _check_text(key: str, value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return f"{key} must be a non-empty string (got {value!r})"
+    return None
+
+
+def _check_ip(key: str, value: object) -> str | None:
+    problem = _check_text(key, value)
+    if problem is not None:
+        return problem
+    try:
+        ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return f"{key} must be an IP address (got {value!r})"
+    return None
+
+
+def _check_positive(key: str, value: object) -> str | None:
+    if not _is_number(value) or float(value) <= 0:
+        return f"{key} must be a positive number (got {value!r})"
+    return None
+
+
+def _range_check(low: float, high: float) -> Callable[[str, object], str | None]:
+    def check(key: str, value: object) -> str | None:
+        if not _is_number(value) or not low <= float(value) <= high:
+            return f"{key} must be a number between {low:g} and {high:g} (got {value!r})"
+        return None
+
+    return check
+
+
+# How each recognized key is validated. Every NetScopeConfig field is
+# listed here, and the two sets are kept equal by a test, so a new field
+# cannot ship unvalidated.
+_VALIDATORS: dict[str, Callable[[str, object], str | None]] = {
+    "public_dns_target": _check_text,
+    "dns_lookup_domain": _check_text,
+    "public_cdn_url": _check_text,
+    "gateway": _check_text,
+    "bandwidth_url": _check_text,
+    "bandwidth_seconds": _check_positive,
+    "geo_db_path": _check_text,
+    "home_ip": _check_ip,
+    "home_latitude": _range_check(-90.0, 90.0),
+    "home_longitude": _range_check(-180.0, 180.0),
+    "asn_db_path": _check_text,
+}
+
+
+def validate_config_data(data: dict) -> list[str]:
+    """Every problem with the recognized keys of a parsed config.toml,
+    as human-readable sentences; [] when the values are usable. Unknown
+    keys are not problems here -- they are ignored by `load_config` and
+    named by the doctor as the typos they usually are."""
+    problems: list[str] = []
+    for key, value in data.items():
+        validator = _VALIDATORS.get(key)
+        if validator is None:
+            continue
+        problem = validator(key, value)
+        if problem is not None:
+            problems.append(problem)
+    has_latitude = "home_latitude" in data
+    has_longitude = "home_longitude" in data
+    if has_latitude != has_longitude:
+        problems.append("home_latitude and home_longitude must be set together (a single coordinate locates nothing)")
+    return problems
+
+
+def read_config_data(path: Path) -> dict:
+    """The parsed TOML table at `path`, or ConfigError when the file
+    cannot be read or is not valid TOML."""
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(path, [f"not valid TOML: {exc}"]) from exc
+    except OSError as exc:
+        raise ConfigError(path, [f"cannot be read: {exc.strerror or exc}"]) from exc
+
+
 def load_config(path: Path | None = None) -> NetScopeConfig:
     """Load NetScopeConfig from a TOML file at `path` (default
     `~/.netscope/config.toml`), or return built-in defaults unchanged
@@ -130,15 +241,31 @@ def load_config(path: Path | None = None) -> NetScopeConfig:
     per NetScope's "zero required configuration" requirement.
 
     Keys in the TOML file that aren't a known NetScopeConfig field are
-    ignored rather than raising -- this keeps the loader intentionally
-    simple (no validation framework) for what is currently a four-field
-    config object; a typo'd or future/unknown key doesn't crash
-    NetScope.
+    ignored rather than raising -- a typo'd or future/unknown key doesn't
+    crash NetScope (`netscope doctor` names them).
+
+    Known keys ARE validated (v0.24): before, any TOML value was passed
+    straight into the dataclass, so `bandwidth_seconds = "fast"` crashed
+    `netscope speed` with a TypeError deep inside the probe, and an
+    unparsable file crashed every command -- `doctor` included -- with a
+    raw traceback. Now a bad file raises ConfigError naming every
+    problem at once. String values are stripped of surrounding
+    whitespace and coordinates arrive as floats.
     """
     path = path if path is not None else DEFAULT_CONFIG_PATH
     if not path.exists():
         return NetScopeConfig()
-    with open(path, "rb") as f:
-        data = tomllib.load(f)
-    kwargs = {key: value for key, value in data.items() if key in _KNOWN_FIELDS}
+    data = read_config_data(path)
+    problems = validate_config_data(data)
+    if problems:
+        raise ConfigError(path, problems)
+    kwargs: dict = {}
+    for key, value in data.items():
+        if key not in _KNOWN_FIELDS:
+            continue
+        if isinstance(value, str):
+            value = value.strip()
+        elif key in ("home_latitude", "home_longitude", "bandwidth_seconds"):
+            value = float(value)
+        kwargs[key] = value
     return NetScopeConfig(**kwargs)

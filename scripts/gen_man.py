@@ -24,7 +24,9 @@ TARGET = ROOT / "docs" / "netscope.1"
 
 def main() -> None:
     page = render_man_page(build_arg_parser())
-    TARGET.write_text(page, encoding="utf-8")
+    # newline="\n": the page is committed with LF line endings; without it
+    # `make man` on Windows rewrote every line as CRLF.
+    TARGET.write_text(page, encoding="utf-8", newline="\n")
     print(f"wrote {TARGET.relative_to(ROOT)} ({len(page.splitlines())} lines)")
 
 

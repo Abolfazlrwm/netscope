@@ -1,0 +1,11 @@
+# The oldest dependency versions NetScope declares support for -- used by
+# CI's minimum-dependency job (`pip install -c .github/constraints-min.txt`)
+# so every declared floor in pyproject.toml is actually exercised.
+# Keep each line equal to its pyproject.toml floor; where another floor
+# forces a later version, the forced version is pinned and noted.
+icmplib==3.0.4
+dnspython==2.8.0
+httpx==0.28.1
+psutil==6.0.0
+rich==13.3.3    # pyproject floor 13.0.0; textual 6.0.0 requires >= 13.3.3
+textual==6.0.0

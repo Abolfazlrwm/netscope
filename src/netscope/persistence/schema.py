@@ -136,7 +136,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # v1 -> v2 migration note: version 2 adds `throughput_baselines` and
 # changes nothing else. The migration is purely additive -- every v1
@@ -159,6 +159,17 @@ SCHEMA_VERSION = 4
 # `IF NOT EXISTS`, so opening a v3 database under v4 creates the new
 # table alongside the existing rows and bumps `user_version`. No data
 # is moved, rewritten, or dropped; there is nothing to roll back.
+#
+# v4 -> v5 migration note (v0.24): version 5 adds one index,
+# `idx_measurements_time` on measurements(timestamp, id), and changes
+# nothing else. "The newest N rounds" (`netscope history`, the TUI
+# history and services screens) orders the whole log by time; without
+# an index that was a full scan plus a temporary sort -- 2.75 s per
+# call on a million-row log (~3 months of a 30-second monitor), measured
+# -- and with it, a short backward index walk. Purely additive: building
+# the index on the first v0.24 start takes a moment on a large log, and
+# dropping it (`DROP INDEX idx_measurements_time`) would be the complete
+# rollback.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS measurements (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -175,6 +186,9 @@ CREATE TABLE IF NOT EXISTS measurements (
 );
 CREATE INDEX IF NOT EXISTS idx_measurements_target_time
     ON measurements(target, timestamp);
+-- v5: newest-first reads across every target (`latest()`).
+CREATE INDEX IF NOT EXISTS idx_measurements_time
+    ON measurements(timestamp, id);
 
 CREATE TABLE IF NOT EXISTS route_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -297,6 +311,33 @@ CREATE TABLE IF NOT EXISTS incident_evidence (
 """
 
 
+class DatabaseOpenError(RuntimeError):
+    """The database file could not be opened or initialized at all -- an
+    unwritable directory, a file that is not a SQLite database, a disk
+    error, or (subclass) a schema from a newer release. One failure type
+    for the composition root to translate into a clean user-facing
+    message, instead of a raw sqlite3 traceback out of every command."""
+
+
+class IncompatibleSchemaError(DatabaseOpenError):
+    """The database was written by a NEWER NetScope than this one.
+
+    Raised instead of opening it: this release cannot know what a later
+    schema changed, and the pre-v0.24 behavior -- silently re-stamping
+    `user_version` down to this release's number -- corrupted the file's
+    own record of its era, so the newer release would later "migrate" it
+    again from the wrong starting point. The file is left exactly as it
+    was found."""
+
+    def __init__(self, found: int, supported: int) -> None:
+        super().__init__(
+            f"the database was written by a newer netscope (schema v{found}); this release understands up to "
+            f"v{supported} -- upgrade netscope (pip install -U netscope). The file was left untouched."
+        )
+        self.found = found
+        self.supported = supported
+
+
 def initialize_database(conn: sqlite3.Connection) -> None:
     """Create every table/index in SCHEMA if it doesn't already exist,
     enable foreign-key enforcement, and record SCHEMA_VERSION.
@@ -305,10 +346,19 @@ def initialize_database(conn: sqlite3.Connection) -> None:
     is `IF NOT EXISTS`, so calling this on an already-initialized
     database with existing rows is a no-op as far as those rows are
     concerned -- nothing is dropped, truncated, or recreated.
+
+    The recorded version only ever moves forward (v0.24): an older
+    database is migrated additively and stamped with SCHEMA_VERSION, an
+    up-to-date one is left alone, and a database from a newer release
+    raises IncompatibleSchemaError before anything is written to it.
     """
     conn.execute("PRAGMA foreign_keys = ON")
+    current = get_schema_version(conn)
+    if current > SCHEMA_VERSION:
+        raise IncompatibleSchemaError(current, SCHEMA_VERSION)
     conn.executescript(SCHEMA)
-    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    if current < SCHEMA_VERSION:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
 
@@ -357,8 +407,42 @@ def create_connection(db_path: Path | str) -> sqlite3.Connection:
     boundary, where the execute+fetch pair already lives.
     """
     path = Path(db_path)
-    if str(path) != ":memory:":
-        path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, check_same_thread=False)
-    initialize_database(conn)
+    try:
+        if str(path) != ":memory:":
+            path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, check_same_thread=False)
+    except (OSError, sqlite3.Error) as exc:
+        raise DatabaseOpenError(f"cannot open {path}: {exc}") from exc
+    try:
+        if str(path) != ":memory:":
+            _enable_wal(conn)
+        initialize_database(conn)
+    except IncompatibleSchemaError:
+        conn.close()  # never leak a connection to a file we refused to open
+        raise
+    except sqlite3.Error as exc:  # "file is not a database", a locked or unreadable file, disk I/O
+        conn.close()
+        raise DatabaseOpenError(f"cannot initialize {path}: {exc}") from exc
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> str:
+    """Switch a file database to write-ahead logging; return the journal
+    mode SQLite reports afterwards.
+
+    Why (v0.24): NetScope is routinely several processes over one file --
+    a `monitor` writing every round, the TUI, ad-hoc `report`/`history`
+    reads. In SQLite's default rollback-journal mode a long read blocks
+    every writer until it finishes, so a big `report` could make the
+    monitor's next save fail with "database is locked". In WAL mode
+    readers never block writers, nor writers readers; only writers queue
+    behind each other, and NetScope's writes are tiny. The mode is stored
+    in the file, so this is a no-op after the first open. Where WAL is
+    unavailable (some network filesystems) SQLite simply keeps the
+    previous mode, which is what this then reports -- never an error.
+    """
+    (mode,) = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    return str(mode)

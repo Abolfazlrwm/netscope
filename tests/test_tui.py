@@ -777,7 +777,7 @@ async def test_tui_checks_table_shows_where_the_target_lives():
         assert await _wait_for_rounds(pilot, app, 1)
         checks = app.query_one("#checks_table")
         gateway_row = checks.get_row_at(0)
-        assert gateway_row[2] == "—"  # a private address is nowhere: the dash is the honest cell
+        assert str(gateway_row[2]) == "—"  # a private address is nowhere: the dash is the honest cell
         cloudflare_row = checks.get_row_at(1)
         where = str(cloudflare_row[2])
         assert "San Francisco, United States" in where
@@ -928,3 +928,138 @@ async def test_network_screen_degrades_honestly_without_the_databases():
         text = str(screen.query_one("#context_card").render())
         assert "5.202.100.1" in text
         assert "no ASN source wired" in text
+
+
+# ---------------------------------------------------------------------------
+# v0.24: user and network text is shown verbatim, never parsed as markup,
+# and a check that cannot run is reported instead of exiting the shell
+# ---------------------------------------------------------------------------
+
+
+async def test_services_board_shows_a_markup_like_name_verbatim(tmp_path):
+    from rich.text import Text
+
+    service_repo = ServiceRepository.open(tmp_path / "services.db")
+    service_repo.save(Service(name="x[/]", host="vpn.example.net", enabled_checks={ProbeType.ICMP}))
+    app = NetScopeTUI(
+        container=_fake_container(service_repository=service_repo),
+        config=NetScopeConfig(),
+        interval=3600.0,
+        round_fn=_fake_round_fn([_healthy_round()]),
+    )
+    async with app.run_test(size=(130, 40)) as pilot:
+        await pilot.press("s")
+        await _wait_active(pilot, app, ServicesScreen)
+        table = app.screen.query_one("#services_table")
+        await _wait_for(lambda: table.row_count == 1, pilot)
+        cell = table.get_row_at(0)[0]
+        assert "x[/]" in Text.from_markup(str(cell)).plain
+
+
+async def test_dashboard_renders_markup_like_targets_and_errors_verbatim():
+    from rich.text import Text
+
+    measurements = [
+        RawMeasurement(probe_type=ProbeType.HTTP, target="weird[/]host", success=False, error="refused [/red] by [b]peer[/b]"),
+    ]
+    app = NetScopeTUI(
+        container=_fake_container(),
+        config=NetScopeConfig(),
+        interval=3600.0,
+        round_fn=_fake_round_fn([(measurements, _experience(10.0, ExperienceLevel.POOR), None)]),
+    )
+    async with app.run_test(size=(130, 40)) as pilot:
+        table = app.screen.query_one("#checks_table")
+        await _wait_for(lambda: table.row_count == 1, pilot)
+        row = table.get_row_at(0)
+        assert isinstance(row[1], Text) and row[1].plain == "weird[/]host"
+        assert isinstance(row[7], Text) and "[/red]" in row[7].plain
+
+
+class _ExplodingProbe:
+    """A probe whose adapter itself blows up -- not a failed measurement,
+    an exception (the kind a DNS-library bug or a broken socket stack
+    raises)."""
+
+    def __init__(self, probe_type: ProbeType):
+        self.probe_type = probe_type
+
+    def run(self, target: str, **options) -> RawMeasurement:
+        raise RuntimeError("probe adapter exploded")
+
+
+async def test_services_screen_reports_a_check_that_cannot_run_and_keeps_going():
+    probes = {p: _ExplodingProbe(p) for p in (ProbeType.ICMP, ProbeType.DNS, ProbeType.HTTP, ProbeType.TCP, ProbeType.TLS, ProbeType.TRACEROUTE)}
+    app = NetScopeTUI(
+        container=Container(probe_registry=ProbeRegistry(probes=probes)),
+        config=NetScopeConfig(),
+        interval=3600.0,
+        round_fn=_fake_round_fn([_healthy_round()]),
+    )
+    async with app.run_test(size=(130, 40)) as pilot:
+        await pilot.press("s")
+        await _wait_active(pilot, app, ServicesScreen)
+        screen = app.screen
+        target_input = screen.query_one("#service_input")
+        target_input.focus()
+        target_input.value = "example.com"
+        await pilot.press("enter")
+        log = screen.query_one("#check_log")
+
+        def logged() -> str:
+            return "\n".join(strip.text for strip in log.lines)
+
+        await _wait_for(lambda: "could not check example.com" in logged(), pilot)
+        assert "probe adapter exploded" in logged()
+        assert app.is_running  # the shell survived the failed worker
+
+
+async def test_services_board_folds_one_hosts_five_checks_into_one_row():
+    """Each probe records its own target shape -- ICMP/DNS the host,
+    TCP/TLS `host:port`, HTTP a URL. One checked host must still be ONE
+    board row with all five cells, not three half-empty ones (v0.24)."""
+    now = utcnow()
+    rows = [
+        RawMeasurement(probe_type=ProbeType.ICMP, target="example.com", timestamp=now, success=True, latency_ms=10.0),
+        RawMeasurement(probe_type=ProbeType.DNS, target="example.com", timestamp=now, success=True, latency_ms=5.0),
+        RawMeasurement(probe_type=ProbeType.TCP, target="example.com:443", timestamp=now, success=True, latency_ms=11.0),
+        RawMeasurement(probe_type=ProbeType.TLS, target="example.com:443", timestamp=now, success=False, error="certificate verify failed"),
+        RawMeasurement(probe_type=ProbeType.HTTP, target="https://example.com", timestamp=now, success=True, latency_ms=40.0),
+        # a diagnose round's CDN URL is not one of example.com's checks: it keeps its own row
+        RawMeasurement(probe_type=ProbeType.HTTP, target="https://www.cloudflare.com/", timestamp=now, success=True, latency_ms=30.0),
+    ]
+    app = NetScopeTUI(
+        container=_fake_container(repository=_FakeRepo(rows)),
+        config=NetScopeConfig(),
+        interval=3600.0,
+        round_fn=_fake_round_fn([_healthy_round()]),
+    )
+    async with app.run_test(size=(130, 40)) as pilot:
+        await pilot.press("s")
+        await _wait_active(pilot, app, ServicesScreen)
+        table = app.screen.query_one("#services_table")
+        await _wait_for(lambda: table.row_count == 2, pilot)
+        rows_by_target = {str(table.get_row_at(i)[0]): table.get_row_at(i) for i in range(table.row_count)}
+        assert set(rows_by_target) == {"example.com", "https://www.cloudflare.com/"}
+        icmp, dns, tcp, tls, http = (str(cell) for cell in rows_by_target["example.com"][1:6])
+        assert "✓" in icmp and "✓" in dns and "✓" in tcp and "✓" in http
+        assert "✗" in tls  # the failed TLS check lands in its own column of the same row
+
+
+async def test_the_dashboards_default_round_records_what_it_measured(monkeypatch):
+    """v0.24: without an injected round_fn the shell runs
+    run_and_record_round -- dashboard rounds land in the log that
+    history/report/drift read, not only in the learned baseline."""
+    import netscope.ui.tui.app as app_module
+
+    calls: list[tuple] = []
+
+    def spy_round(container, config, gateway):
+        calls.append((container, config, gateway))
+        return _healthy_round()
+
+    monkeypatch.setattr(app_module, "run_and_record_round", spy_round)
+    app = NetScopeTUI(container=_fake_container(), config=NetScopeConfig(), interval=3600.0)
+    async with app.run_test(size=(130, 40)) as pilot:
+        assert await _wait_for_rounds(pilot, app, 1)
+    assert len(calls) >= 1

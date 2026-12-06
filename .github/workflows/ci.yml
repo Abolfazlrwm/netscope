@@ -44,6 +44,27 @@ jobs:
       - name: Run tests
         run: pytest --cov=netscope --cov-report=term-missing
 
+  minimum-dependencies:
+    # Every floor in pyproject.toml, actually installed and tested on the
+    # oldest supported Python. Without this job a floor is a guess: the
+    # tui extra claimed textual>=1.0.0 for releases while textual < 6
+    # broke the dashboard's screen navigation.
+    name: Test (minimum dependencies, Python 3.11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install at the declared floors
+        run: |
+          python -m pip install --upgrade pip
+          pip install -c .github/constraints-min.txt -e ".[tui,dev]"
+      - name: Run tests
+        run: pytest
+
   typecheck:
     name: Type check (mypy)
     runs-on: ubuntu-latest

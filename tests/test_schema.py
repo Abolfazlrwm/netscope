@@ -345,13 +345,53 @@ def test_v1_database_upgrades_additively(tmp_path):
     conn.close()
 
 
-def test_v4_is_the_current_schema_version_with_the_jitter_baselines_table():
+def test_the_v4_jitter_baselines_table_is_part_of_the_current_schema():
     conn = _fresh_connection()
     initialize_database(conn)
-    assert SCHEMA_VERSION == 4
     assert get_schema_version(conn) == SCHEMA_VERSION
     assert "jitter_baselines" in _table_names(conn)
     assert "services" in _table_names(conn)  # the v3 era's table, still present
+    conn.close()
+
+
+def test_v5_is_the_current_schema_version_with_the_measurement_time_index():
+    conn = _fresh_connection()
+    initialize_database(conn)
+    assert SCHEMA_VERSION == 5
+    assert get_schema_version(conn) == SCHEMA_VERSION
+    indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert "idx_measurements_time" in indexes
+    conn.close()
+
+
+def test_newest_first_reads_use_the_time_index_instead_of_a_full_sort():
+    """The query behind `latest()` (history, the TUI history/services
+    screens): a full scan plus a temp-B-tree sort cost 2.75 s on a
+    million-row log before v5; the index makes it a backward walk."""
+    conn = _fresh_connection()
+    initialize_database(conn)
+    plan = " ".join(row[-1] for row in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM measurements ORDER BY timestamp DESC, id DESC LIMIT 200"))
+    assert "idx_measurements_time" in plan
+    assert "TEMP B-TREE" not in plan
+    conn.close()
+
+
+def test_v4_database_upgrades_additively(tmp_path):
+    """A v4 database (what v0.13-v0.23 users have on disk) upgrades in
+    place: the time index appears, user_version moves to 5, and every
+    pre-existing row is untouched."""
+    conn = create_connection(tmp_path / "upgrade4.db")
+    conn.execute("INSERT INTO measurements (probe_type, target, timestamp, success) VALUES ('icmp', 'gw', '2026-11-29T08:00:00+00:00', 1)")
+    conn.execute("DROP INDEX idx_measurements_time")
+    conn.execute("PRAGMA user_version = 4")
+    conn.commit()
+
+    initialize_database(conn)  # what a v0.24 binary does on startup
+
+    assert get_schema_version(conn) == SCHEMA_VERSION
+    indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert "idx_measurements_time" in indexes
+    assert conn.execute("SELECT target, success FROM measurements").fetchone() == ("gw", 1)
     conn.close()
 
 
@@ -461,3 +501,95 @@ def test_connections_allow_cross_thread_use_for_tui_workers():
     row = conn.execute("SELECT name, host FROM services").fetchone()
     assert row == ("thread test", "t.example.net")
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# v0.24: the recorded schema version only moves forward
+# ---------------------------------------------------------------------------
+
+
+def test_a_database_from_a_newer_release_is_refused_and_left_untouched(tmp_path):
+    """Before v0.24 opening a v99 file re-stamped it as v4 -- corrupting
+    its own record of which release wrote it -- and the doctor, which
+    reads the version AFTER the container opened the file, could never
+    see the mismatch it was written to catch."""
+    from netscope.persistence.schema import IncompatibleSchemaError, create_connection
+
+    path = tmp_path / "future.db"
+    raw = sqlite3.connect(path)
+    raw.execute("PRAGMA user_version = 99")
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(IncompatibleSchemaError) as caught:
+        create_connection(path)
+    assert caught.value.found == 99 and caught.value.supported == SCHEMA_VERSION
+    assert "upgrade netscope" in str(caught.value)
+
+    check = sqlite3.connect(path)
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 99
+    tables = check.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    assert tables == []  # not one table was created in a file we refused
+    check.close()
+
+
+def test_reopening_a_current_database_keeps_its_version(tmp_path):
+    path = tmp_path / "current.db"
+    create_connection(path).close()
+    conn = create_connection(path)
+    assert get_schema_version(conn) == SCHEMA_VERSION
+    conn.close()
+
+
+def test_a_file_that_is_not_a_database_raises_database_open_error(tmp_path):
+    from netscope.persistence.schema import DatabaseOpenError
+
+    path = tmp_path / "netscope.db"
+    path.write_bytes(b"this is not a sqlite database at all " * 64)
+    with pytest.raises(DatabaseOpenError, match="cannot initialize"):
+        create_connection(path)
+
+
+def test_an_unusable_location_raises_database_open_error(tmp_path):
+    from netscope.persistence.schema import DatabaseOpenError
+
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("a file where the data directory should be")
+    with pytest.raises(DatabaseOpenError, match="cannot open"):
+        create_connection(blocker / "netscope.db")
+
+
+# ---------------------------------------------------------------------------
+# v0.24: write-ahead logging -- concurrent readers never block the monitor
+# ---------------------------------------------------------------------------
+
+
+def test_file_databases_use_write_ahead_logging(tmp_path):
+    conn = create_connection(tmp_path / "wal.db")
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    conn.close()
+
+
+def test_in_memory_databases_are_left_alone():
+    conn = create_connection(":memory:")
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "memory"
+    conn.close()
+
+
+def test_an_open_read_transaction_no_longer_blocks_a_writer(tmp_path):
+    """A long `report` read holds its snapshot while the monitor saves a
+    round. In rollback-journal mode the writer's commit waits for the
+    reader and fails with "database is locked"; in WAL mode it commits."""
+    path = tmp_path / "busy.db"
+    reader = create_connection(path)
+    writer = create_connection(path)
+    writer.execute("PRAGMA busy_timeout = 200")  # fail fast if it were going to block
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM measurements").fetchone()  # snapshot held open
+    writer.execute("INSERT INTO measurements (probe_type, target, timestamp, success) VALUES ('icmp', 'gw', '2026-12-01T00:00:00+00:00', 1)")
+    writer.commit()  # raised sqlite3.OperationalError ("database is locked") before WAL
+    assert reader.execute("SELECT COUNT(*) FROM measurements").fetchone()[0] == 0  # the reader keeps its consistent snapshot
+    reader.execute("COMMIT")
+    assert reader.execute("SELECT COUNT(*) FROM measurements").fetchone()[0] == 1
+    reader.close()
+    writer.close()

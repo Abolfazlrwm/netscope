@@ -260,3 +260,54 @@ def test_user_baseline_tracks_jitter_targets_independently():
     assert set(ub.jitter.keys()) == {"gateway.local", "1.1.1.1"}
     assert ub.jitter["gateway.local"].mean == 3.0
     assert ub.jitter["1.1.1.1"].mean == 30.0
+
+
+# ---------------------------------------------------------------------------
+# v0.24: exact merging of independently accumulated Welford states
+# ---------------------------------------------------------------------------
+
+
+def _observed(values):
+    metric = MetricBaseline()
+    for value in values:
+        metric.update(value)
+    return metric
+
+
+@pytest.mark.parametrize("split", [0, 1, 7, 19, 20])
+def test_merge_equals_observing_every_sample_in_sequence(split):
+    import random
+
+    rng = random.Random(1234)
+    samples = [rng.uniform(5.0, 80.0) for _ in range(20)]
+    merged = _observed(samples[:split])
+    merged.merge(_observed(samples[split:]))
+    sequential = _observed(samples)
+    assert merged.count == sequential.count
+    assert merged.mean == pytest.approx(sequential.mean, rel=1e-12)
+    assert merged._m2 == pytest.approx(sequential._m2, rel=1e-9)
+    assert merged.stddev == pytest.approx(sequential.stddev, rel=1e-9)
+
+
+def test_merging_an_empty_tracker_changes_nothing():
+    metric = _observed([10.0, 12.0, 11.0])
+    before = (metric.count, metric.mean, metric._m2)
+    metric.merge(MetricBaseline())
+    assert (metric.count, metric.mean, metric._m2) == before
+
+
+def test_user_baseline_merge_covers_every_store_and_keeps_unrelated_targets():
+    base = UserBaseline()
+    base.observe_latency("a", 10.0)
+    base.observe_jitter("a", 1.0)
+    delta = UserBaseline()
+    delta.observe_latency("a", 20.0)
+    delta.observe_packet_loss("b", 25.0)
+    delta.observe_throughput("https://speed.example/", 90.0)
+    delta.observe_jitter("a", 3.0)
+    base.merge(delta)
+    assert base.latency["a"].count == 2 and base.latency["a"].mean == pytest.approx(15.0)
+    assert base.packet_loss["b"].mean == pytest.approx(25.0)
+    assert base.throughput["https://speed.example/"].count == 1
+    assert base.jitter["a"].mean == pytest.approx(2.0)
+    assert set(base.stores()) == {"latency", "packet_loss", "throughput", "jitter"}

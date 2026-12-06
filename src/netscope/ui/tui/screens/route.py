@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
+from rich.markup import escape
+from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -40,6 +42,7 @@ from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from netscope.app.use_cases import RouteAnalysisResult, run_route_analysis
+from netscope.core.models import ProbeType, RawMeasurement
 from netscope.ui.render import route_stability_summary
 
 if TYPE_CHECKING:
@@ -125,13 +128,19 @@ class RouteScreen(Screen):
 
     def _trace(self, target: str) -> None:
         self._last_target = target
-        self.query_one("#route_status", Static).update(f"[dim]tracing {target}…[/dim]")
+        self.query_one("#route_status", Static).update(f"[dim]tracing {escape(target)}…[/dim]")
         self._run_route_worker(target)
 
     @work(thread=True, exclusive=True, group="route")
     def _run_route_worker(self, target: str) -> None:
         shell = cast("NetScopeTUI", self.app)
-        result = run_route_analysis(target, shell.container, resolve_hostnames=True)
+        try:
+            result = run_route_analysis(target, shell.container, resolve_hostnames=True)
+        except Exception as exc:  # noqa: BLE001 -- a trace that cannot run is shown as a failed trace, never fatal
+            # Reuse the honest failure path the screen already renders,
+            # instead of letting the worker's exception exit the app.
+            failed = RawMeasurement(probe_type=ProbeType.TRACEROUTE, target=target, success=False, error=f"{type(exc).__name__}: {exc}")
+            result = RouteAnalysisResult(measurement=failed)
         self.post_message(RouteDone(target=target, result=result))
 
     def on_route_done(self, message: RouteDone) -> None:
@@ -148,19 +157,21 @@ class RouteScreen(Screen):
 
         if not result.success:
             error = " ".join((result.measurement.error or "traceroute failed").split())[:80]
-            status.update(f"[red]✗ route to {target} failed[/] [dim]— {error}[/]")
+            status.update(f"[red]✗ route to {escape(target)} failed[/] [dim]— {escape(error)}[/]")
             return
 
         for hop in result.snapshot.hops if result.snapshot is not None else []:
-            host = hop.hostname or "—"
-            address = hop.address or "—"
+            # Reverse-DNS names are chosen by whoever owns the hop's
+            # address block: shown verbatim, never parsed as markup.
+            host = Text(hop.hostname or "—")
+            address = Text(hop.address or "—")
             ttl_cell = f"[yellow]{hop.ttl}![/]" if hop.is_unstable else str(hop.ttl)
             table.add_row(
                 ttl_cell,
                 host,
                 address,
                 self._network_cell(hop),
-                hop.country or "—",
+                Text(hop.country or "—"),
                 f"{hop.packet_loss_pct:.0f}%",
                 f"{hop.avg_rtt_ms:.1f} ms" if hop.avg_rtt_ms is not None else "—",
             )
@@ -172,8 +183,10 @@ class RouteScreen(Screen):
         churn = result.churn
         churn_line = ""
         if churn is not None:
-            churn_line = f" · {route_stability_summary(churn, result.prior_runs, compact=True)}"
-        status.update(f"[green]✓[/] route to [bold]{target}[/] · {table.row_count} hops{churn_line} · [dim]enter: trace a target · r: re-trace[/]")
+            churn_line = f" · {escape(route_stability_summary(churn, result.prior_runs, compact=True))}"
+        status.update(
+            f"[green]✓[/] route to [bold]{escape(target)}[/] · {table.row_count} hops{churn_line} · [dim]enter: trace a target · r: re-trace[/]"
+        )
 
     def _network_cell(self, hop: RouteHop) -> str:
         """One hop's ownership cell, the SAME wording the CLI's shared
@@ -185,5 +198,5 @@ class RouteScreen(Screen):
         if not hop.asn:
             return "[dim]—[/]"
         if hop.organization:
-            return f"[magenta]{hop.asn}[/] [dim]{hop.organization}[/]"
-        return f"[magenta]{hop.asn}[/]"
+            return f"[magenta]{escape(hop.asn)}[/] [dim]{escape(hop.organization)}[/]"
+        return f"[magenta]{escape(hop.asn)}[/]"

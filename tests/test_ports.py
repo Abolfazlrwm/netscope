@@ -136,6 +136,11 @@ class _FakeBaselineRepository:
             return UserBaseline()
         return self._stored
 
+    def merge(self, delta: UserBaseline) -> None:
+        if self._stored is None:
+            self._stored = UserBaseline()
+        self._stored.merge(delta)
+
 
 class _MissingSaveMethod:
     """Has load() but no save() -- must NOT satisfy BaselineRepository."""
@@ -143,12 +148,30 @@ class _MissingSaveMethod:
     def load(self) -> UserBaseline:
         return UserBaseline()
 
+    def merge(self, delta: UserBaseline) -> None:
+        pass
+
 
 class _MissingLoadMethod:
     """Has save() but no load() -- must NOT satisfy BaselineRepository."""
 
     def save(self, baseline: UserBaseline) -> None:
         pass
+
+    def merge(self, delta: UserBaseline) -> None:
+        pass
+
+
+class _MissingMergeMethod:
+    """Has save() and load() but no merge() -- the pre-v0.24 shape, which
+    can only persist learning by overwriting it: must NOT satisfy
+    BaselineRepository."""
+
+    def save(self, baseline: UserBaseline) -> None:
+        pass
+
+    def load(self) -> UserBaseline:
+        return UserBaseline()
 
 
 def test_conforming_fake_satisfies_baseline_repository_protocol_structurally():
@@ -164,6 +187,18 @@ def test_object_missing_save_method_does_not_satisfy_baseline_repository():
 
 def test_object_missing_load_method_does_not_satisfy_baseline_repository():
     assert isinstance(_MissingLoadMethod(), BaselineRepository) is False
+
+
+def test_object_missing_merge_method_does_not_satisfy_baseline_repository():
+    assert isinstance(_MissingMergeMethod(), BaselineRepository) is False
+
+
+def test_concrete_sqlite_repository_satisfies_the_extended_port(tmp_path):
+    from netscope.persistence.baseline_repository import BaselineRepository as SqliteBaselineRepository
+
+    repository = SqliteBaselineRepository.open(tmp_path / "port.db")
+    assert isinstance(repository, BaselineRepository)
+    repository.close()
 
 
 def test_unrelated_object_does_not_satisfy_baseline_repository():

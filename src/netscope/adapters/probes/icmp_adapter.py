@@ -48,6 +48,12 @@ def _classify_icmp_error(measurement: RawMeasurement) -> ProbeErrorType | None:
     if measurement.success:
         return None
 
+    if measurement.error_type is not None:
+        # The probe classified the failure where the real exception was
+        # available (v0.24: name-resolution failures arrive as
+        # DNS_FAILURE) -- a typed answer beats re-deriving one from text.
+        return measurement.error_type
+
     if measurement.error is None:
         return ProbeErrorType.TIMEOUT
 

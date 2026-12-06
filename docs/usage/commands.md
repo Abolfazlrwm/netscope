@@ -4,6 +4,13 @@ All commands accept `--verbose / -v` (INFO-level logging) *after* the
 subcommand: `netscope diagnose -v`. Commands that produce a result also accept
 `--json` — see [JSON output](json-output.md).
 
+**Exit codes** (v0.24): `0` success; `1` the command ran but could not do its
+job (a failed route trace, an export that could not be written, a degrading
+drift verdict under `--fail-on-degrading`, a failing doctor row); `2` usage
+errors (an out-of-range number such as `--limit 0`), an invalid config file, or
+a database that cannot be opened; `130` interrupted with Ctrl+C. Expected
+failures print one clean line — never a traceback.
+
 ## `netscope diagnose`
 
 Run one diagnostic round: gateway reachability, DNS resolution, and a public
@@ -26,6 +33,25 @@ Probe one target with any subset of the checks and report the result.
 |---|---|
 | `--checks LIST` | comma-separated subset of `icmp,dns,tcp,tls,http` (default: all five) |
 | `--json` | machine-readable output |
+
+The target may name a port or be a URL (v0.24): `example.com`,
+`example.com:8443`, `[2001:db8::1]:8443`, `https://example.com/path`. ICMP and
+DNS always address the bare host; TCP and TLS use the named port, or **443**
+when none is given; HTTP fetches the target as written (`https://` is assumed).
+IPv6-only targets and literals are measured; for dual-stack hosts IPv4 is tried
+first. What each check measures:
+
+- **tcp** — connection establishment only: the name is resolved *before* the
+  clock starts, an unresolvable name is a `dns_failure`, and the address that
+  answered is recorded.
+- **tls** — the handshake, verifying the certificate against the system trust
+  store plus the certifi bundle (Python on Windows only sees roots already
+  present locally). The certificate's expiry is evidence: the detail column
+  reads `certificate valid for 52 more days`, and a certificate within **14
+  days** of expiry (or past it) gets a warning line under the results.
+- **dns** — one lookup through the system's configured nameservers, tried in
+  order until one answers; nameservers that did not answer are listed in the
+  evidence (`unresponsive_nameservers` in `--json`).
 
 ### Packet-loss confirmation
 
@@ -194,9 +220,9 @@ The seven checks:
 
 | Check | What it asks | Warns when | Fails when |
 |---|---|---|---|
-| `environment` | netscope version, Python, platform | — | — |
-| `config` | re-reads `config.toml` the loader consumed | keys the loader silently ignores (a typo'd key does nothing) | the file is not valid TOML |
-| `database` | schema era + `PRAGMA quick_check` | no repository wired (in-memory session) | schema era foreign to this code, or a file that will not open |
+| `environment` | netscope version, Python, platform, data directory | — | — |
+| `config` | re-reads `config.toml` the loader consumed | keys the loader silently ignores (a typo'd key does nothing) | the file is not valid TOML, or a known key holds a value of the wrong type/range (v0.24) |
+| `database` | schema era + `PRAGMA quick_check` | no repository wired (in-memory session) | the file cannot be opened at all — unwritable directory, not a SQLite file, written by a newer NetScope (v0.24: reported as a row even though every other command refuses to start) |
 | `gateway` | what `diagnose` would probe (config first, then the OS) | no gateway found — the honest absence state | — |
 | `icmp` | can this process take the privileged path? | raw sockets unavailable — the documented UDP fallback | — |
 | `dns` | one real resolution through the wired probe | resolution fails (offline is a real state) | — |
@@ -236,12 +262,53 @@ Large windows are rendered honestly: per-target tables show the newest 40 rows
 and *disclose* how many older rows were omitted — aggregates always cover the
 full window.
 
+Every output file is written **atomically** (v0.24): the content goes to a
+temporary file in the same directory and replaces the target in one rename, so
+a reader — a node_exporter scrape, a spreadsheet — only ever sees the previous
+complete file or the new one, and a failed write (missing directory, no
+permission) leaves nothing behind and exits `1`. CSV text cells that a
+spreadsheet would evaluate as a formula (leading `=`, `+`, `-`, `@`) are
+prefixed with an apostrophe.
+
+## `netscope prune --older-than DAYS` (v0.24)
+
+Explicit, opt-in **data retention**. The measurement log only grows on its own
+— a 30-second `monitor` writes about 11,500 rows a day — and nothing is ever
+pruned automatically. `prune` deletes measurements and route snapshots (with
+their hops) older than the window. The learned baselines and the saved service
+list are **never** touched: your normal survives a prune.
+
+| Flag | Meaning |
+|---|---|
+| `--older-than DAYS` | required: delete history older than this many days |
+| `--dry-run` | only count what would be deleted; change nothing |
+| `--vacuum` | afterwards, rebuild the database file so the freed space returns to the disk (takes a moment, and temporarily needs free space about the size of the database) |
+| `--json` | machine-readable payload (`measurements`, `route_snapshots`, `cutoff`, `bytes_before`/`bytes_after`) |
+
+```bash
+$ netscope prune --older-than 90 --dry-run      # what would go?
+$ netscope prune --older-than 90 --vacuum       # keep three months, shrink the file
+```
+
+Measured on a million-row log: `--older-than 30 --vacuum` removed 654,540 rows
+and shrank the file from 195.6 MB to 65.5 MB in 5.4 seconds. A cron line keeps
+the log bounded:
+
+```bash
+0 4 * * 0  netscope prune --older-than 180 --vacuum
+```
+
 ## `netscope monitor`
 
 Run continuous measurement rounds with incident detection: a problem must be
 sustained for 3 consecutive rounds to open an incident, and a sustained-healthy
 stretch to close one — single noisy samples never flap incident state.
 Ctrl+C stops; a summary of open/closed incidents prints on exit.
+
+A round's independent probes run side by side (v0.24), so a round lasts about
+as long as its slowest probe. A round whose log entry cannot be written — a
+full disk, a briefly locked database — is still shown, with one line saying it
+was not saved, and the loop carries on.
 
 | Flag | Meaning |
 |---|---|

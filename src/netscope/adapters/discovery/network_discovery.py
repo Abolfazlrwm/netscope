@@ -20,6 +20,8 @@ own docstring in core/models.py for why it exists as a separate type.
 
 from __future__ import annotations
 
+import ipaddress
+
 from netscope.adapters.discovery.network_type_classifier import classify_network_type
 from netscope.core.models import NetworkContext, NetworkInterface, NetworkSnapshot, utcnow
 
@@ -64,7 +66,7 @@ class PsutilNetworkDiscovery:
                     name=name,
                     is_up=is_up,
                     addresses=addresses,
-                    is_loopback="loopback" in (stats.flags if stats else "").split(","),
+                    is_loopback=_is_loopback(stats.flags if stats else "", addresses),
                     network_type=classify_network_type(name),
                 )
             )
@@ -83,3 +85,23 @@ class PsutilNetworkDiscovery:
         a replacement.
         """
         return NetworkContext.from_snapshot(self.discover())
+
+
+def _is_loopback(flags: str, addresses: list[str]) -> bool:
+    """Whether an interface is the loopback: the OS's own `loopback` flag
+    where it reports one, otherwise -- psutil reports no flags at all on
+    Windows, where "Loopback Pseudo-Interface 1" used to be classified as
+    a real network interface (v0.24) -- an interface whose every address
+    is a loopback address. IPv6 zone suffixes (`fe80::1%lo0`) are
+    stripped before parsing; an unparsable address means "not loopback"."""
+    if "loopback" in flags.split(","):
+        return True
+    if not addresses:
+        return False
+    for address in addresses:
+        try:
+            if not ipaddress.ip_address(address.split("%", 1)[0]).is_loopback:
+                return False
+        except ValueError:
+            return False
+    return True
