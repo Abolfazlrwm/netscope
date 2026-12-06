@@ -136,3 +136,87 @@ def test_resolver_never_raises_on_socket_errors(monkeypatch):
     monkeypatch.setattr(hr, "_resolve_one", boom)
     resolver = HostnameResolver(timeout=2.0)
     assert resolver.resolve_all(["127.0.0.1"]) == {"127.0.0.1": None}
+
+
+# ---------------------------------------------------------------------------
+# v0.24: the default route the OS would actually use
+# ---------------------------------------------------------------------------
+
+
+def test_linux_picks_the_lowest_metric_default_route(monkeypatch, tmp_path):
+    """A docked laptop: Wi-Fi listed first (metric 600), Ethernet second
+    (metric 100). The kernel routes via Ethernet, and so must diagnose."""
+    import netscope.adapters.discovery.gateway_detector as gd
+
+    proc = tmp_path / "route"
+    proc.write_text(
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+        "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n"
+        "eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+    )
+    monkeypatch.setattr(gd, "_PROC_NET_ROUTE", proc)
+    assert _detect_linux() == "10.0.0.1"
+
+
+def test_linux_skips_routes_that_are_down_or_have_no_gateway_flag(monkeypatch, tmp_path):
+    import netscope.adapters.discovery.gateway_detector as gd
+
+    proc = tmp_path / "route"
+    proc.write_text(
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+        "eth0\t00000000\t0100000A\t0002\t0\t0\t10\t00000000\t0\t0\t0\n"  # RTF_UP missing: down
+        "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n"
+    )
+    monkeypatch.setattr(gd, "_PROC_NET_ROUTE", proc)
+    assert _detect_linux() == "192.168.1.1"
+
+
+_ROUTE_PRINT_TWO_DEFAULTS = """\
+===========================================================================
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.100     55
+          0.0.0.0          0.0.0.0       10.8.0.1        10.8.0.6       5
+===========================================================================
+Persistent Routes:
+  Network Address          Netmask  Gateway Address  Metric
+          0.0.0.0          0.0.0.0      172.16.0.1  Default
+===========================================================================
+"""
+
+
+def test_windows_picks_the_lowest_metric_active_route_and_ignores_persistent_ones():
+    from netscope.adapters.discovery.gateway_detector import _lowest_metric_active_gateway
+
+    assert _lowest_metric_active_gateway(_ROUTE_PRINT_TWO_DEFAULTS) == "10.8.0.1"  # the VPN wins on metric
+    persistent_only = _ROUTE_PRINT_TWO_DEFAULTS.split("Persistent Routes:")[1]
+    assert _lowest_metric_active_gateway(persistent_only) is None  # a persistent route is not "in use"
+
+
+def test_windows_parsing_does_not_depend_on_english_section_headers():
+    from netscope.adapters.discovery.gateway_detector import _lowest_metric_active_gateway
+
+    german = _ROUTE_PRINT_TWO_DEFAULTS.replace("Active Routes:", "Aktive Routen:").replace("Persistent Routes:", "Ständige Routen:")
+    assert _lowest_metric_active_gateway(german) == "10.8.0.1"
+
+
+def test_windows_route_print_is_decoded_leniently(monkeypatch):
+    """`route print` speaks the console's OEM code page; strict decoding
+    could raise UnicodeDecodeError out of `netscope diagnose`."""
+    import netscope.adapters.discovery.gateway_detector as gd
+
+    captured = {}
+
+    class FakeCompleted:
+        stdout = _ROUTE_PRINT_TWO_DEFAULTS
+
+    def fake_run(*args, **kwargs):
+        captured.update(kwargs)
+        return FakeCompleted()
+
+    monkeypatch.setattr(gd.shutil, "which", lambda name: "C:\\Windows\\route.exe")
+    monkeypatch.setattr(gd.subprocess, "run", fake_run)
+    assert _detect_windows() == "10.8.0.1"
+    assert captured.get("errors") == "replace"

@@ -45,32 +45,56 @@ from pathlib import Path
 _PROC_NET_ROUTE = Path("/proc/net/route")
 
 
+# /proc/net/route flag bits (linux/route.h): the route is usable, and it
+# goes through a gateway (rather than being directly attached).
+_RTF_UP = 0x0001
+_RTF_GATEWAY = 0x0002
+
+
 def _detect_linux() -> str | None:
-    """Linux: read the default route from /proc/net/route."""
+    """Linux: the default route from /proc/net/route the kernel would use.
+
+    With several default routes -- Ethernet and Wi-Fi at once, a VPN on
+    top -- the kernel picks the lowest metric, and so does this (v0.24;
+    it used to return whichever line came first, so on a docked laptop
+    diagnose could probe the Wi-Fi router while traffic left by cable).
+    Routes that are down or have no gateway are skipped. Rows carrying
+    fewer columns than the kernel writes are read as far as they go.
+    """
     try:
         lines = _PROC_NET_ROUTE.read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    best: tuple[int, str] | None = None
     for line in lines[1:]:  # first line is the header
         parts = line.split()
         if len(parts) < 3:
             continue
-        _iface, destination, gateway = parts[0], parts[1], parts[2]
+        destination, gateway = parts[1], parts[2]
         if destination != "00000000" or gateway == "00000000":
             continue
         try:
+            flags = int(parts[3], 16) if len(parts) > 3 else _RTF_UP | _RTF_GATEWAY
+            metric = int(parts[6]) if len(parts) > 6 else 0
+            if len(parts) > 7 and int(parts[7], 16) != 0:
+                continue  # a non-zero mask is not the default route
             packed = bytes.fromhex(gateway)
-            # /proc/net/route stores the address little-endian
-            addr = ".".join(str(b) for b in reversed(packed))
         except ValueError:
             continue
-        if addr.count(".") == 3 and not addr.startswith("0.0.0.0"):
-            return addr
-    return None
+        if flags & (_RTF_UP | _RTF_GATEWAY) != (_RTF_UP | _RTF_GATEWAY):
+            continue
+        # /proc/net/route stores the IPv4 address little-endian.
+        address = ".".join(str(b) for b in reversed(packed))
+        if address.count(".") != 3 or address.startswith("0.0.0.0"):
+            continue
+        if best is None or metric < best[0]:
+            best = (metric, address)
+    return best[1] if best is not None else None
 
 
 def _detect_macos() -> str | None:
-    """macOS: parse `route -n get default`."""
+    """macOS: ask `route -n get default` -- the kernel's own choice, so
+    multiple default routes are already resolved by the OS."""
     if shutil.which("route") is None:
         return None
     try:
@@ -78,6 +102,7 @@ def _detect_macos() -> str | None:
             ["route", "-n", "get", "default"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=5,
             check=False,
         ).stdout
@@ -87,8 +112,27 @@ def _detect_macos() -> str | None:
     return match.group(1) if match else None
 
 
+# An ACTIVE default route row of `route print`: destination, netmask,
+# gateway, interface, metric -- five columns. Persistent-route rows have
+# four (no interface column) and the IPv6 table has its own layout, so
+# matching this exact shape selects active IPv4 default routes without
+# reading any section header -- which Windows translates ("Active
+# Routes:" is "Aktive Routen:" on a German system).
+_WINDOWS_DEFAULT_ROUTE = re.compile(r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d{1,3}(?:\.\d{1,3}){3})\s+\d{1,3}(?:\.\d{1,3}){3}\s+(\d+)\s*$")
+
+
 def _detect_windows() -> str | None:
-    """Windows: parse the active default route from `route print`."""
+    """Windows: the lowest-metric active default route from `route print`.
+
+    v0.24: when a VPN or a second adapter adds another default route the
+    lowest metric wins -- Windows' own rule (it used to be whichever row
+    came first); persistent routes, which may point at a network that is
+    not even connected, are never taken for the gateway in use; and the
+    output is decoded with errors="replace": `route print` speaks the
+    console's OEM code page, and on a localized system the strict locale
+    decoding used before could raise UnicodeDecodeError straight out of
+    `netscope diagnose`.
+    """
     if shutil.which("route") is None:
         return None
     try:
@@ -96,22 +140,28 @@ def _detect_windows() -> str | None:
             ["route", "print", "0.0.0.0"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=5,
             check=False,
         ).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
-    # The active-route table row: destination 0.0.0.0, netmask 0.0.0.0, then gateway.
-    for line in out.splitlines():
-        if "0.0.0.0" not in line:
+    return _lowest_metric_active_gateway(out)
+
+
+def _lowest_metric_active_gateway(route_print_output: str) -> str | None:
+    """The gateway of the lowest-metric active IPv4 default route in
+    `route print` output (see _WINDOWS_DEFAULT_ROUTE), or None. Ties
+    keep the first row, as Windows lists them."""
+    best: tuple[int, str] | None = None
+    for line in route_print_output.splitlines():
+        match = _WINDOWS_DEFAULT_ROUTE.match(line)
+        if match is None:
             continue
-        match = re.search(
-            r"0\.0\.0\.0\s+0\.0\.0\.0\s+(\d{1,3}(?:\.\d{1,3}){3})",
-            line,
-        )
-        if match:
-            return match.group(1)
-    return None
+        gateway, metric = match.group(1), int(match.group(2))
+        if best is None or metric < best[0]:
+            best = (metric, gateway)
+    return best[1] if best is not None else None
 
 
 class GatewayDetector:
