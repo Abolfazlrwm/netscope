@@ -120,6 +120,33 @@ _TYPE_FLOAT = 15
 # all three.
 _NODE_SIZE_BYTES = {24: 6, 28: 7, 32: 8}
 
+# How deep the decoder follows nested maps, arrays and pointers before
+# declaring the file corrupt. Genuine GeoLite2 records nest about five
+# levels deep (libmaxminddb's own ceiling is 512). 64 sits far above
+# anything a real database needs and far below Python's recursion
+# limit, so a corrupt or hostile file -- a pointer cycle, a map that
+# contains itself -- is reported as MMDBFormatError instead of
+# escaping as a RecursionError that would take the whole CLI down.
+_MAX_DECODE_DEPTH = 64
+
+# Largest byte width each integer type may declare (spec "Data
+# Types"). A wider payload is not a bigger number, it is a corrupt
+# record -- the reference readers reject it the same way.
+_MAX_INT_BYTES = {
+    _TYPE_UINT16: 2,
+    _TYPE_UINT32: 4,
+    _TYPE_INT32: 4,
+    _TYPE_UINT64: 8,
+    _TYPE_UINT128: 16,
+}
+
+# Every low-level failure a malformed buffer can provoke while it is
+# being decoded. They are normalized into MMDBFormatError at the
+# reader's public boundaries (`__init__` and `get`), so callers meet
+# exactly one failure type -- the contract the adapters below (and the
+# README's "a corrupt mmdb falls through, never to a crash") rely on.
+_DECODE_FAILURES = (IndexError, struct.error, UnicodeDecodeError, OverflowError, RecursionError)
+
 
 class MMDBFormatError(ValueError):
     """The file is not a MaxMind DB this reader can parse -- bad
@@ -172,11 +199,19 @@ class MMDBReader:
 
     def __init__(self, path: str | Path) -> None:
         self._buffer = Path(path).read_bytes()
+        self._metadata_start = len(self._buffer)  # narrowed by _parse_metadata
         self._metadata = self._parse_metadata()
         meta = self._metadata
         self._node_size = _NODE_SIZE_BYTES[meta.record_size]
         self._tree_size = meta.node_count * self._node_size
         self._data_section_offset = self._tree_size + _DATA_SECTION_SEPARATOR
+        # The search tree and the separator must fit in front of the
+        # metadata marker. A node_count that claims more tree than the
+        # file holds would otherwise make every record read past the
+        # end (Python slices silently come back short, so the walk
+        # would wander through garbage instead of failing).
+        if self._data_section_offset > self._metadata_start:
+            raise MMDBFormatError(f"metadata declares {meta.node_count} search-tree nodes, more than the file holds -- truncated or corrupt database")
         self._ipv4_entry: int | None = None  # None = not computed yet
 
     # -- metadata -------------------------------------------------
@@ -185,6 +220,7 @@ class MMDBReader:
         marker_at = self._buffer.rfind(_METADATA_MARKER)
         if marker_at < 0:
             raise MMDBFormatError("no MaxMind metadata marker found -- not an mmdb file")
+        self._metadata_start = marker_at
         metadata_start = marker_at + len(_METADATA_MARKER)
         try:
             # Pointers inside the metadata section are relative to the
@@ -193,7 +229,7 @@ class MMDBReader:
             # pointer base) -- shared keys like "en" point backward
             # within metadata, never into the data section.
             raw, _ = self._decode_at(metadata_start, pointer_base=metadata_start)
-        except (IndexError, struct.error) as exc:
+        except _DECODE_FAILURES as exc:
             raise MMDBFormatError(f"metadata section is truncated or corrupt: {exc}") from exc
         if not isinstance(raw, dict):
             raise MMDBFormatError("metadata section did not decode to a map")
@@ -207,6 +243,12 @@ class MMDBReader:
             )
         except KeyError as exc:
             raise MMDBFormatError(f"metadata is missing required field: {exc}") from exc
+        except (TypeError, ValueError) as exc:
+            # A required field that decoded to a map, a string or a
+            # list is a corrupt metadata section, not a number.
+            raise MMDBFormatError(f"metadata field has the wrong type: {exc}") from exc
+        if meta.node_count < 0:
+            raise MMDBFormatError(f"negative node_count: {meta.node_count}")
         if meta.record_size not in _NODE_SIZE_BYTES:
             raise MMDBFormatError(f"unsupported record_size: {meta.record_size}")
         if meta.ip_version not in (4, 6):
@@ -286,7 +328,13 @@ class MMDBReader:
             # value by writers (value = node_count + 16 + offset), so
             # the file offset is value - node_count measured from the
             # tree's end -- the arithmetic the reference readers use.
-            data, _ = self._decode_at(self._tree_size + node - meta.node_count, pointer_base=self._data_section_offset)
+            data_offset = self._tree_size + node - meta.node_count
+            if not self._data_section_offset <= data_offset < self._metadata_start:
+                raise MMDBFormatError("search tree points outside the data section -- corrupt database")
+            try:
+                data, _ = self._decode_at(data_offset, pointer_base=self._data_section_offset)
+            except _DECODE_FAILURES as exc:
+                raise MMDBFormatError(f"data record is truncated or corrupt: {exc}") from exc
             return data if isinstance(data, dict) else None
         raise MMDBFormatError("search tree ends mid-address -- corrupt database")
 
@@ -297,13 +345,30 @@ class MMDBReader:
     # work without hidden state: each level consumes exactly what it
     # declares and hands the next offset back up.
 
-    def _decode_at(self, offset: int, pointer_base: int) -> tuple[Any, int]:
+    def _payload(self, offset: int, size: int) -> bytes:
+        """Exactly `size` bytes at `offset`, or MMDBFormatError. Python
+        slices past the end silently come back short -- a truncated
+        string would decode to the wrong text and a truncated integer
+        to the wrong number -- so the length is checked, never
+        assumed."""
+        end = offset + size
+        if end > len(self._buffer):
+            raise MMDBFormatError(f"value at offset {offset} declares {size} bytes but the file ends first")
+        return self._buffer[offset:end]
+
+    def _decode_at(self, offset: int, pointer_base: int, depth: int = 0) -> tuple[Any, int]:
         """Decode one value at an absolute buffer offset. `pointer_base`
         is where type-1 pointers resolve from: the data section start
         for tree-leaf payloads, the metadata map's own start inside the
         metadata section (reference-reader semantics). Every decode
         returns `(value, next_offset)` -- the offset tuple is what
-        makes nested structures work without hidden state."""
+        makes nested structures work without hidden state.
+
+        `depth` counts the maps, arrays and pointers already entered;
+        past `_MAX_DECODE_DEPTH` the structure is declared corrupt (see
+        the constant for why)."""
+        if depth > _MAX_DECODE_DEPTH:
+            raise MMDBFormatError(f"data nests deeper than {_MAX_DECODE_DEPTH} levels -- corrupt or hostile database (pointer cycle?)")
         ctrl = self._buffer[offset]
         offset += 1
         type_code = ctrl >> 5
@@ -312,33 +377,40 @@ class MMDBReader:
         if type_code == _TYPE_EXTENDED:
             type_code = self._buffer[offset] + 7
             offset += 1
+            if type_code <= _TYPE_MAP:
+                # Extended types start at 8 (spec: the second byte holds
+                # `type - 7`, and 1..7 already have their own encoding).
+                raise MMDBFormatError(f"invalid extended type byte at offset {offset - 1}")
 
         if type_code == _TYPE_POINTER:
-            return self._decode_pointer(size, offset, pointer_base)
+            return self._decode_pointer(size, offset, pointer_base, depth)
 
         if size == 29:
             size = 29 + self._buffer[offset]
             offset += 1
         elif size == 30:
-            size = 285 + int.from_bytes(self._buffer[offset : offset + 2], "big")
+            size = 285 + int.from_bytes(self._payload(offset, 2), "big")
             offset += 2
         elif size == 31:
-            size = 65821 + int.from_bytes(self._buffer[offset : offset + 3], "big")
+            size = 65821 + int.from_bytes(self._payload(offset, 3), "big")
             offset += 3
 
-        b = self._buffer
         if type_code == _TYPE_UTF8_STRING:
-            return b[offset : offset + size].decode("utf-8"), offset + size
+            return self._payload(offset, size).decode("utf-8"), offset + size
         if type_code == _TYPE_BYTES:
-            return b[offset : offset + size], offset + size
-        if type_code in (_TYPE_UINT16, _TYPE_UINT32, _TYPE_UINT64, _TYPE_UINT128):
-            return int.from_bytes(b[offset : offset + size], "big"), offset + size
-        if type_code == _TYPE_INT32:
-            return int.from_bytes(b[offset : offset + size], "big", signed=True), offset + size
+            return self._payload(offset, size), offset + size
+        if type_code in _MAX_INT_BYTES:
+            if size > _MAX_INT_BYTES[type_code]:
+                raise MMDBFormatError(f"integer type {type_code} declares {size} bytes (at most {_MAX_INT_BYTES[type_code]} allowed)")
+            return int.from_bytes(self._payload(offset, size), "big", signed=type_code == _TYPE_INT32), offset + size
         if type_code == _TYPE_DOUBLE:
-            return struct.unpack("!d", b[offset : offset + 8])[0], offset + 8
+            if size != 8:
+                raise MMDBFormatError(f"double declares {size} bytes (the spec requires exactly 8)")
+            return struct.unpack("!d", self._payload(offset, 8))[0], offset + 8
         if type_code == _TYPE_FLOAT:
-            return struct.unpack("!f", b[offset : offset + 4])[0], offset + 4
+            if size != 4:
+                raise MMDBFormatError(f"float declares {size} bytes (the spec requires exactly 4)")
+            return struct.unpack("!f", self._payload(offset, 4))[0], offset + 4
         if type_code == _TYPE_BOOL:
             if size == 2:
                 raise MMDBFormatError("boolean reserved encoding (size 2)")
@@ -346,56 +418,63 @@ class MMDBReader:
         if type_code == _TYPE_MAP:
             result: dict[str, Any] = {}
             for _ in range(size):
-                key, offset = self._decode_at(offset, pointer_base)
+                key, offset = self._decode_at(offset, pointer_base, depth + 1)
                 if not isinstance(key, str):
                     raise MMDBFormatError("map key is not a string")
-                value, offset = self._decode_at(offset, pointer_base)
+                value, offset = self._decode_at(offset, pointer_base, depth + 1)
                 result[key] = value
             return result, offset
         if type_code == _TYPE_ARRAY:
             items: list[Any] = []
             for _ in range(size):
-                item, offset = self._decode_at(offset, pointer_base)
+                item, offset = self._decode_at(offset, pointer_base, depth + 1)
                 items.append(item)
             return items, offset
         if type_code == 13:  # end marker (deprecated) -- decodes to None
             return None, offset
         if type_code == 12:  # data cache container (deprecated) -- opaque
-            return b[offset : offset + size], offset + size
+            return self._payload(offset, size), offset + size
         raise MMDBFormatError(f"unsupported data type code: {type_code}")
 
-    def _decode_pointer(self, size_field: int, offset: int, pointer_base: int) -> tuple[Any, int]:
+    def _decode_pointer(self, size_field: int, offset: int, pointer_base: int, depth: int) -> tuple[Any, int]:
         """Pointers reuse the 5-bit size field: its top two bits
         select how many bytes follow (1-4) and its low three bits are
         the pointer's HIGH bits. Sizes 1 and 2 carry a fixed bias
         (2048 / 526336) per the spec's pointer table; the resolved
         value is an offset relative to `pointer_base` -- the data
         section start for tree payloads, the metadata start for
-        metadata-internal pointers."""
+        metadata-internal pointers.
+
+        "It is illegal for a pointer to point to another pointer" (spec,
+        "Pointer - 1"); libmaxminddb rejects it as invalid data and so
+        does this reader -- together with the depth ceiling, that keeps
+        a crafted file from looping the decoder forever."""
         selector = (size_field >> 3) & 0x3
-        b = self._buffer
+        b = self._payload(offset, selector + 1)
         if selector == 0:
-            pointer = ((size_field & 0x7) << 8) | b[offset]
-            end = offset + 1
+            pointer = ((size_field & 0x7) << 8) | b[0]
             bias = 0
         elif selector == 1:
-            pointer = ((size_field & 0x7) << 16) | (b[offset] << 8) | b[offset + 1]
-            end = offset + 2
+            pointer = ((size_field & 0x7) << 16) | (b[0] << 8) | b[1]
             bias = 2048
         elif selector == 2:
-            pointer = ((size_field & 0x7) << 24) | (b[offset] << 16) | (b[offset + 1] << 8) | b[offset + 2]
-            end = offset + 3
+            pointer = ((size_field & 0x7) << 24) | (b[0] << 16) | (b[1] << 8) | b[2]
             bias = 526336
         else:
-            pointer = int.from_bytes(b[offset : offset + 4], "big")
-            end = offset + 4
+            pointer = int.from_bytes(b, "big")
             bias = 0
+        end = offset + selector + 1
+        target = pointer_base + pointer + bias
+        if target >= len(self._buffer):
+            raise MMDBFormatError(f"pointer at offset {offset} targets {target}, past the end of the file")
+        if self._buffer[target] >> 5 == _TYPE_POINTER:
+            raise MMDBFormatError(f"pointer at offset {offset} points to another pointer -- illegal per the MaxMind DB spec")
         # The enclosing map/array continues AFTER THE POINTER BYTES,
         # never after the pointed-to value -- the pointer is a
         # reference, not an inline payload (getting this wrong
         # resynchronizes the stream to the target's end, which only
         # files that actually use pointers expose).
-        value, _ = self._decode_at(pointer_base + pointer + bias, pointer_base)
+        value, _ = self._decode_at(target, pointer_base, depth + 1)
         return value, end
 
 
