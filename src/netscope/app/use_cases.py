@@ -959,20 +959,34 @@ def _group_rounds(
     *,
     max_gap_seconds: int,
 ) -> list[HistoryRound]:
-    """Group a flat measurement list into rounds, oldest first: two
-    consecutive measurements belong to the same round while their
-    timestamps are at most `max_gap_seconds` apart. Shared by
+    """Group a flat measurement list into rounds, oldest first. Shared by
     `recent_rounds` and the evidence report -- one round definition,
-    everywhere."""
+    everywhere.
+
+    A measurement starts a new round when it comes more than
+    `max_gap_seconds` after the current round's first measurement, OR
+    when the current round already holds a measurement of the same
+    (probe type, target) -- a round measures each of its targets once
+    (loss confirmation folds its sweeps into one measurement), so a
+    repeat can only be the next round (v0.24). With the time rule alone,
+    `netscope monitor` at its default 30-second interval stored rounds
+    ~40 s apart, inside the 120-second window, and `history` and the
+    report merged consecutive monitor rounds into one -- scoring the
+    merged set as if it were a single round.
+    """
     ascending = sorted(measurements, key=lambda m: m.timestamp)
     rounds: list[HistoryRound] = []
     current: HistoryRound | None = None
+    seen: set[tuple[ProbeType, str]] = set()
     gap = timedelta(seconds=max_gap_seconds)
     for m in ascending:
-        if current is None or (m.timestamp - current.timestamp) > gap:
+        key = (m.probe_type, m.target)
+        if current is None or (m.timestamp - current.timestamp) > gap or key in seen:
             current = HistoryRound(timestamp=m.timestamp)
             rounds.append(current)
+            seen = set()
         current.measurements.append(m)
+        seen.add(key)
     return rounds
 
 

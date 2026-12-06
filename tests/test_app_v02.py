@@ -618,3 +618,25 @@ def test_drift_alarm_first_evaluation_degrading_raises_immediately():
     raised = session.process(_drift_report("degrading"))
     assert raised.kind is DriftAlarmKind.RAISED
     assert session.last_verdict == "degrading"
+
+
+def test_monitor_rounds_at_the_default_interval_are_not_merged(tmp_path):
+    """v0.24: `monitor --interval 30` stores a round every ~40 s -- inside
+    the 120-second grouping window -- so history used to merge
+    consecutive monitor rounds into one. A repeated (probe, target) pair
+    is the next round, whatever the interval."""
+    repo = MeasurementRepository.open(tmp_path / "db.sqlite")
+    container = Container(probe_registry=ProbeRegistry(), measurement_repository=repo)
+    base = datetime.now(UTC) - timedelta(hours=1)
+    targets = [(ProbeType.ICMP, "192.168.1.1"), (ProbeType.ICMP, "1.1.1.1"), (ProbeType.DNS, "example.com"), (ProbeType.HTTP, "https://cdn.example/")]
+    for round_index in range(5):
+        start = base + timedelta(seconds=40 * round_index)
+        for offset, (probe_type, target) in enumerate(targets):
+            repo.save(
+                RawMeasurement(probe_type=probe_type, target=target, success=True, latency_ms=5.0, timestamp=start + timedelta(seconds=offset * 2))
+            )
+
+    rounds = recent_rounds(container, limit=10)
+    assert len(rounds) == 5
+    assert all(len(r.measurements) == 4 for r in rounds)
+    repo.close()
