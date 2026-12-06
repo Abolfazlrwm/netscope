@@ -1630,3 +1630,62 @@ def test_doctor_command_does_not_reimplement_the_inspection():
     assert "socket." not in source
     assert "tomllib" not in source
     assert "PRAGMA" not in source
+
+
+# ---------------------------------------------------------------------------
+# v0.24: untrusted text is printed verbatim, never interpreted as Rich markup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["x[/]", "office [vpn]", "[b]loud[/b]", "[link=x]y[/link]"])
+def test_service_names_that_look_like_markup_round_trip_verbatim(tmp_path, capsys, name):
+    """A service name is user text. Before v0.24 a name like 'x[/]'
+    crashed `service add` -- and then bricked `service list` and
+    `service remove` for good, since every render raised MarkupError --
+    while 'office [vpn]' silently lost its '[vpn]' to the style parser."""
+    container, _probes = _service_container(tmp_path)
+    assert run_service_add_command(container, name, "vpn.example.net", {ProbeType.ICMP}) == 0
+    assert name in capsys.readouterr().out
+    assert run_service_list_command(container) == 0
+    assert name in capsys.readouterr().out
+    assert run_service_remove_command(container, name) == 0
+    assert name in capsys.readouterr().out
+
+
+def test_measurement_text_that_looks_like_markup_is_printed_verbatim(capsys):
+    from netscope.ui.render import console, measurements_table
+
+    measurement = RawMeasurement(probe_type=ProbeType.HTTP, target="t[/]x", success=False, error="boom [/red] [b]x[/b]")
+    console().print(measurements_table([measurement], title="Checks against t[/]x"))
+    out = capsys.readouterr().out
+    assert out.count("t[/]x") == 2  # the title and the target cell
+    assert "boom [/red] [b]x[/b]" in out
+
+
+def test_route_hostnames_from_reverse_dns_are_never_markup(capsys):
+    """Whoever controls a hop's address block controls its PTR record --
+    that text must not be able to style, hide or hyperlink anything."""
+    from netscope.ui.render import console, route_table
+
+    hops = [RouteHop(ttl=1, address="192.0.2.1", hostname="[link=x]bank[/link]", avg_rtt_ms=1.0, packet_loss_pct=0.0)]
+    console().print(route_table(hops))
+    assert "[link=x]bank[/link]" in capsys.readouterr().out
+
+
+def test_tui_hint_keeps_the_extra_name_in_brackets(capsys, monkeypatch):
+    """`pip install netscope[tui]` used to print as `pip install netscope`:
+    Rich swallowed the lowercase `[tui]` as a style tag."""
+    import builtins
+
+    from netscope.ui.cli import run_tui_command
+
+    real_import = builtins.__import__
+
+    def no_textual(name, *args, **kwargs):
+        if name.startswith("netscope.ui.tui"):
+            raise ImportError("No module named 'textual'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_textual)
+    assert run_tui_command() == 1
+    assert "pip install netscope[tui]" in capsys.readouterr().out

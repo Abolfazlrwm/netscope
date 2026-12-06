@@ -777,7 +777,7 @@ async def test_tui_checks_table_shows_where_the_target_lives():
         assert await _wait_for_rounds(pilot, app, 1)
         checks = app.query_one("#checks_table")
         gateway_row = checks.get_row_at(0)
-        assert gateway_row[2] == "—"  # a private address is nowhere: the dash is the honest cell
+        assert str(gateway_row[2]) == "—"  # a private address is nowhere: the dash is the honest cell
         cloudflare_row = checks.get_row_at(1)
         where = str(cloudflare_row[2])
         assert "San Francisco, United States" in where
@@ -928,3 +928,87 @@ async def test_network_screen_degrades_honestly_without_the_databases():
         text = str(screen.query_one("#context_card").render())
         assert "5.202.100.1" in text
         assert "no ASN source wired" in text
+
+
+# ---------------------------------------------------------------------------
+# v0.24: user and network text is shown verbatim, never parsed as markup,
+# and a check that cannot run is reported instead of exiting the shell
+# ---------------------------------------------------------------------------
+
+
+async def test_services_board_shows_a_markup_like_name_verbatim(tmp_path):
+    from rich.text import Text
+
+    service_repo = ServiceRepository.open(tmp_path / "services.db")
+    service_repo.save(Service(name="x[/]", host="vpn.example.net", enabled_checks={ProbeType.ICMP}))
+    app = NetScopeTUI(
+        container=_fake_container(service_repository=service_repo),
+        config=NetScopeConfig(),
+        interval=3600.0,
+        round_fn=_fake_round_fn([_healthy_round()]),
+    )
+    async with app.run_test(size=(130, 40)) as pilot:
+        await pilot.press("s")
+        await _wait_active(pilot, app, ServicesScreen)
+        table = app.screen.query_one("#services_table")
+        await _wait_for(lambda: table.row_count == 1, pilot)
+        cell = table.get_row_at(0)[0]
+        assert "x[/]" in Text.from_markup(str(cell)).plain
+
+
+async def test_dashboard_renders_markup_like_targets_and_errors_verbatim():
+    from rich.text import Text
+
+    measurements = [
+        RawMeasurement(probe_type=ProbeType.HTTP, target="weird[/]host", success=False, error="refused [/red] by [b]peer[/b]"),
+    ]
+    app = NetScopeTUI(
+        container=_fake_container(),
+        config=NetScopeConfig(),
+        interval=3600.0,
+        round_fn=_fake_round_fn([(measurements, _experience(10.0, ExperienceLevel.POOR), None)]),
+    )
+    async with app.run_test(size=(130, 40)) as pilot:
+        table = app.screen.query_one("#checks_table")
+        await _wait_for(lambda: table.row_count == 1, pilot)
+        row = table.get_row_at(0)
+        assert isinstance(row[1], Text) and row[1].plain == "weird[/]host"
+        assert isinstance(row[7], Text) and "[/red]" in row[7].plain
+
+
+class _ExplodingProbe:
+    """A probe whose adapter itself blows up -- not a failed measurement,
+    an exception (the kind a DNS-library bug or a broken socket stack
+    raises)."""
+
+    def __init__(self, probe_type: ProbeType):
+        self.probe_type = probe_type
+
+    def run(self, target: str, **options) -> RawMeasurement:
+        raise RuntimeError("probe adapter exploded")
+
+
+async def test_services_screen_reports_a_check_that_cannot_run_and_keeps_going():
+    probes = {p: _ExplodingProbe(p) for p in (ProbeType.ICMP, ProbeType.DNS, ProbeType.HTTP, ProbeType.TCP, ProbeType.TLS, ProbeType.TRACEROUTE)}
+    app = NetScopeTUI(
+        container=Container(probe_registry=ProbeRegistry(probes=probes)),
+        config=NetScopeConfig(),
+        interval=3600.0,
+        round_fn=_fake_round_fn([_healthy_round()]),
+    )
+    async with app.run_test(size=(130, 40)) as pilot:
+        await pilot.press("s")
+        await _wait_active(pilot, app, ServicesScreen)
+        screen = app.screen
+        target_input = screen.query_one("#service_input")
+        target_input.focus()
+        target_input.value = "example.com"
+        await pilot.press("enter")
+        log = screen.query_one("#check_log")
+
+        def logged() -> str:
+            return "\n".join(strip.text for strip in log.lines)
+
+        await _wait_for(lambda: "could not check example.com" in logged(), pilot)
+        assert "probe adapter exploded" in logged()
+        assert app.is_running  # the shell survived the failed worker

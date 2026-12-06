@@ -24,6 +24,7 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -150,7 +151,9 @@ def sparkline(values: Sequence[float | None]) -> str:
 
 
 def measurements_table(measurements: list[RawMeasurement], *, title: str | None = None) -> Table:
-    table = Table(title=title, show_header=True, header_style="bold cyan", expand=True)
+    # Titles quote targets and service names (user text) -- escaped, so a
+    # bracket in a name can neither vanish as a style tag nor crash Rich.
+    table = Table(title=escape(title) if title is not None else None, show_header=True, header_style="bold cyan", expand=True)
     table.add_column("Check", style="cyan", no_wrap=True)
     table.add_column("Target", overflow="fold")
     table.add_column("Status", justify="center")
@@ -166,14 +169,17 @@ def measurements_table(measurements: list[RawMeasurement], *, title: str | None 
             error_type = m.error_type.value if m.error_type is not None else "failed"
             status = Text(f"✗ {error_type}", style="red")
         detail = truncate(m.error) if not m.success else _success_detail(m)
+        # Target and detail carry user input and network-controlled text
+        # (error messages, DNS answers, redirect URLs): Text() cells are
+        # rendered verbatim, never parsed as Rich markup.
         table.add_row(
             m.probe_type.value,
-            m.target,
+            Text(m.target),
             status,
             format_latency(m.latency_ms),
             format_pct(m.packet_loss_pct),
             format_latency(m.jitter_ms),
-            detail or "",
+            Text(detail or ""),
         )
     return table
 
@@ -355,7 +361,7 @@ def route_table(hops: list[RouteHop], *, title: str | None = None) -> Table:
     after it -- the number-only shape the TASK-022 text table
     answers renders as the bare AS number, never a placeholder
     name."""
-    table = Table(title=title, show_header=True, header_style="bold cyan", expand=True)
+    table = Table(title=escape(title) if title is not None else None, show_header=True, header_style="bold cyan", expand=True)
     table.add_column("#", justify="right", style="dim", no_wrap=True)
     table.add_column("Host", overflow="fold")
     table.add_column("Address", overflow="fold")
@@ -374,12 +380,14 @@ def route_table(hops: list[RouteHop], *, title: str | None = None) -> Table:
                 network.append(f" {hop.organization}", style="dim")
         else:
             network.append("—", style="dim")
+        # Hostnames come from reverse DNS -- whoever controls the hop's
+        # address block controls that text -- so it is never parsed as markup.
         table.add_row(
             str(hop.ttl),
-            hop.hostname or "—",
-            hop.address or Text("*", style="dim"),
+            Text(hop.hostname or "—"),
+            Text(hop.address) if hop.address else Text("*", style="dim"),
             network,
-            hop.country or "—",
+            Text(hop.country or "—"),
             rtt,
             loss,
         )

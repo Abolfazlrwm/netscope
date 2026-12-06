@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
+from rich.markup import escape
+from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -140,7 +142,7 @@ class NetworkScreen(Screen):
             self._latest_snapshot = None
             self.query_one("#context_card", Static).update(
                 "[bold]Network context[/]\n[red]unavailable[/]\n[dim]discovery failed:[/]\n[dim] "
-                + " ".join((message.error or "").split())[:120]
+                + escape(" ".join((message.error or "").split())[:120])
                 + "[/]"
             )
             return
@@ -162,7 +164,7 @@ class NetworkScreen(Screen):
         for iface in snapshot.interfaces:
             state = "[green]● up[/]" if iface.is_up else "[dim]○ down[/]"
             addresses = "\n".join(iface.addresses[:2]) or "—"
-            table.add_row(iface.name, iface.network_type.value, state, addresses)
+            table.add_row(Text(iface.name), iface.network_type.value, state, Text(addresses))
 
     def _paint_card(self) -> None:
         """Repaint the context card from the two facts it is made of --
@@ -186,11 +188,11 @@ class NetworkScreen(Screen):
         primary = next((iface for iface in snapshot.interfaces if iface.is_up and not iface.is_loopback), None)
         lines = [
             "[bold]Network context[/]",
-            f"gateway: [bold]{shell.gateway or 'not detected'}[/]",
+            f"gateway: [bold]{escape(shell.gateway or 'not detected')}[/]",
             f"interfaces: {up}/{total} up",
         ]
         if primary is not None:
-            lines.append(f"primary: [bold]{primary.name}[/] [dim]({primary.network_type.value})[/]")
+            lines.append(f"primary: [bold]{escape(primary.name)}[/] [dim]({primary.network_type.value})[/]")
         lines.append(f"[dim]discovered {snapshot.timestamp.strftime('%H:%M:%S')} · r re-discover[/]")
         return "\n".join(lines)
 
@@ -219,7 +221,7 @@ class NetworkScreen(Screen):
                     "[dim]set home_ip in config.toml to name your own place and network[/]",
                 ]
             return ["[bold]Your line[/]", "[dim]home unknown — set home_ip (or home coordinates) in config.toml[/]"]
-        lines = [f"[bold]Your line[/] [dim]{config.home_ip}[/]"]
+        lines = [f"[bold]Your line[/] [dim]{escape(config.home_ip)}[/]"]
         geo = container.geo_lookup
         if geo is None:
             lines.append("[dim]no GeoLite2-City database wired — your place stays unnamed (docs/usage/geoip.md)[/]")
@@ -236,7 +238,7 @@ class NetworkScreen(Screen):
                 lines.append("[dim]the geo database does not know this address[/]")
             else:
                 text = geo_summary(geo_extra(info))
-                lines.append(text if text else "[dim]the geo database knows the address but names nothing[/]")
+                lines.append(escape(text) if text else "[dim]the geo database knows the address but names nothing[/]")
         asn = container.asn_lookup
         if asn is None:
             lines.append("[dim]no ASN source wired — your network stays unnamed (docs/usage/geoip.md)[/]")
@@ -252,5 +254,5 @@ class NetworkScreen(Screen):
             elif record is None or record.asn is None:
                 lines.append("[dim]the ASN source does not know this address[/]")
             else:
-                lines.append(asn_summary(asn_extra(record)))
+                lines.append(escape(asn_summary(asn_extra(record))))
         return lines

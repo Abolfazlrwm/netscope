@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
+from rich.markup import escape
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
@@ -167,4 +168,4 @@ class DiagnosticsScreen(Screen):
         if diagnosis.classification.value == "insufficient_evidence":
             log.write("[yellow]Not enough evidence to name a cause yet.[/]")
         for line in explain(diagnosis).splitlines():
-            log.write(line)
+            log.write(escape(line))
