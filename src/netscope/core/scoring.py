@@ -125,7 +125,13 @@ def _evaluate_metric(store: dict[str, MetricBaseline], target: str, value: float
         # checked directly: a value that finally differs from an
         # otherwise perfectly stable target is real evidence of change,
         # not something to wave through as healthy.
-        if value == metric.mean:
+        #
+        # Only a change for the WORSE, though (v0.24): latency, loss and
+        # jitter are all lower-is-better, so a value below a perfectly
+        # stable mean -- a consistently lossy link that finally reads 0%
+        # loss -- is an improvement and must not score as a total failure
+        # (the `sigma <= 0` rule below says the same for varied baselines).
+        if value <= metric.mean:
             return MetricEvaluation(score=_NEUTRAL_SCORE, confidence=1.0)
         return MetricEvaluation(score=0.0, confidence=1.0)
 

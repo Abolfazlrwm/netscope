@@ -597,3 +597,19 @@ def test_evidence_from_jitter_immature_baseline_makes_no_claim_yet():
     assert e.tested is True
     assert e.severity == Severity.INFO
     assert e.confidence == pytest.approx(1 / 5)
+
+
+def test_evidence_from_latency_zero_variance_improvement_is_info_not_critical():
+    """v0.24: lower-is-better -- below a perfectly stable mean is healthy
+    evidence; its distance has no sigma, so deviation stays None."""
+    baseline = _mature_latency_baseline("1.1.1.1", [20.0] * 6)
+    e = evidence_from_latency("gateway_latency", _measurement(latency_ms=12.0), baseline)
+    assert e.severity == Severity.INFO
+    assert e.deviation is None
+    assert e.expected_value == 20.0
+
+
+def test_an_improvement_against_a_stable_baseline_never_produces_a_diagnosis():
+    baseline = _mature_latency_baseline("192.168.1.1", [20.0] * 6)
+    e = evidence_from_latency("gateway_latency", _measurement(target="192.168.1.1", latency_ms=5.0), baseline)
+    assert diagnose([e]) is None

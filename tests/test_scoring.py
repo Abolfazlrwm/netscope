@@ -392,3 +392,12 @@ def test_scoring_never_mutates_the_jitter_store_it_is_given():
     score_measurements([_measurement(latency_ms=20.0, packet_loss_pct=0.0, jitter_ms=22.0)], ub)
 
     assert (ub.jitter["1.1.1.1"].count, ub.jitter["1.1.1.1"].mean) == before
+
+
+def test_zero_variance_baseline_improvement_is_not_scored_as_failure():
+    """v0.24: a link that lost exactly 25% on every sweep and finally
+    reads 0% improved -- before, any value != the stable mean scored 0,
+    so the improvement read as an outage."""
+    baseline = _mature_latency_baseline("1.1.1.1", [20.0] * 6)
+    event = score_measurements([_measurement(latency_ms=12.0, packet_loss_pct=None)], baseline)
+    assert event.score == pytest.approx(100.0)
