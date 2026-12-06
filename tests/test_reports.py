@@ -918,3 +918,42 @@ def test_prometheus_escapes_label_values_per_the_spec():
     text = evidence_report_prometheus(build_evidence_report(_container(repo), days=7, until=UNTIL))
 
     assert 'netscope_target_measurements{target="weird\\"host\\\\x"} 1' in text
+
+
+# ---------------------------------------------------------------------------
+# v0.24: CSV exports never hand a spreadsheet a formula
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("payload", ['=HYPERLINK("http://evil.example","x")', "+1+1", "-2+3", "@SUM(A1)", "\tTAB"])
+def test_csv_text_neutralizes_formula_triggers(payload):
+    from netscope.app.reports import csv_text
+
+    assert csv_text(payload) == "'" + payload
+
+
+def test_csv_text_leaves_ordinary_text_alone():
+    from netscope.app.reports import csv_text
+
+    assert csv_text("example.com") == "example.com"
+    assert csv_text("") == ""
+    assert csv_text("timeout -- no reply") == "timeout -- no reply"
+
+
+def test_evidence_and_history_csv_neutralize_hostile_text_but_not_numbers():
+    import csv as csv_module
+    import io
+
+    from netscope.app.reports import evidence_report_csv, history_rounds_csv
+    from netscope.app.use_cases import EvidenceReport, HistoryRound, _target_reports
+    from netscope.core.models import ProbeType, RawMeasurement, utcnow
+
+    now = utcnow()
+    hostile = RawMeasurement(probe_type=ProbeType.HTTP, target="=cmd|' /C calc'!A0", timestamp=now, success=False, error="@evil", latency_ms=-1.5)
+    report = EvidenceReport(since=now, until=now, target_reports=_target_reports([hostile]))
+    evidence_rows = list(csv_module.reader(io.StringIO(evidence_report_csv(report))))
+    assert evidence_rows[1][0].startswith("'=")
+    assert evidence_rows[1][9] == "'@evil"
+    assert evidence_rows[1][4] == "-1.5"  # a negative number is data, never prefixed
+    history_rows = list(csv_module.reader(io.StringIO(history_rounds_csv([HistoryRound(timestamp=now, measurements=[hostile])]))))
+    assert history_rows[1][5].startswith("'=") and history_rows[1][11] == "'@evil"
