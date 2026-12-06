@@ -345,13 +345,53 @@ def test_v1_database_upgrades_additively(tmp_path):
     conn.close()
 
 
-def test_v4_is_the_current_schema_version_with_the_jitter_baselines_table():
+def test_the_v4_jitter_baselines_table_is_part_of_the_current_schema():
     conn = _fresh_connection()
     initialize_database(conn)
-    assert SCHEMA_VERSION == 4
     assert get_schema_version(conn) == SCHEMA_VERSION
     assert "jitter_baselines" in _table_names(conn)
     assert "services" in _table_names(conn)  # the v3 era's table, still present
+    conn.close()
+
+
+def test_v5_is_the_current_schema_version_with_the_measurement_time_index():
+    conn = _fresh_connection()
+    initialize_database(conn)
+    assert SCHEMA_VERSION == 5
+    assert get_schema_version(conn) == SCHEMA_VERSION
+    indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert "idx_measurements_time" in indexes
+    conn.close()
+
+
+def test_newest_first_reads_use_the_time_index_instead_of_a_full_sort():
+    """The query behind `latest()` (history, the TUI history/services
+    screens): a full scan plus a temp-B-tree sort cost 2.75 s on a
+    million-row log before v5; the index makes it a backward walk."""
+    conn = _fresh_connection()
+    initialize_database(conn)
+    plan = " ".join(row[-1] for row in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM measurements ORDER BY timestamp DESC, id DESC LIMIT 200"))
+    assert "idx_measurements_time" in plan
+    assert "TEMP B-TREE" not in plan
+    conn.close()
+
+
+def test_v4_database_upgrades_additively(tmp_path):
+    """A v4 database (what v0.13-v0.23 users have on disk) upgrades in
+    place: the time index appears, user_version moves to 5, and every
+    pre-existing row is untouched."""
+    conn = create_connection(tmp_path / "upgrade4.db")
+    conn.execute("INSERT INTO measurements (probe_type, target, timestamp, success) VALUES ('icmp', 'gw', '2026-11-29T08:00:00+00:00', 1)")
+    conn.execute("DROP INDEX idx_measurements_time")
+    conn.execute("PRAGMA user_version = 4")
+    conn.commit()
+
+    initialize_database(conn)  # what a v0.24 binary does on startup
+
+    assert get_schema_version(conn) == SCHEMA_VERSION
+    indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert "idx_measurements_time" in indexes
+    assert conn.execute("SELECT target, success FROM measurements").fetchone() == ("gw", 1)
     conn.close()
 
 

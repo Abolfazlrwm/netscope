@@ -257,8 +257,23 @@ class MeasurementRepository:
         v0.5's evidence report walks the window as one range query per
         target instead of one unbounded scan of the whole log; this is
         the target list that makes that possible."""
+        # A loose index scan (v0.24): hop from each target straight to the
+        # next one through idx_measurements_target_time -- O(targets x log
+        # rows) -- instead of reading every index entry for DISTINCT,
+        # which cost ~220 ms on a million-row log. Same result, same order.
         with self._lock:
-            cur = self._conn.execute("SELECT DISTINCT target FROM measurements ORDER BY target ASC")
+            cur = self._conn.execute(
+                """
+                WITH RECURSIVE distinct_targets(target) AS (
+                    SELECT MIN(target) FROM measurements
+                    UNION ALL
+                    SELECT (SELECT MIN(target) FROM measurements WHERE target > distinct_targets.target)
+                    FROM distinct_targets
+                    WHERE distinct_targets.target IS NOT NULL
+                )
+                SELECT target FROM distinct_targets WHERE target IS NOT NULL
+                """
+            )
             return [row[0] for row in cur.fetchall()]
 
     def schema_version(self) -> int:

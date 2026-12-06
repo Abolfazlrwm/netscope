@@ -136,7 +136,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # v1 -> v2 migration note: version 2 adds `throughput_baselines` and
 # changes nothing else. The migration is purely additive -- every v1
@@ -159,6 +159,17 @@ SCHEMA_VERSION = 4
 # `IF NOT EXISTS`, so opening a v3 database under v4 creates the new
 # table alongside the existing rows and bumps `user_version`. No data
 # is moved, rewritten, or dropped; there is nothing to roll back.
+#
+# v4 -> v5 migration note (v0.24): version 5 adds one index,
+# `idx_measurements_time` on measurements(timestamp, id), and changes
+# nothing else. "The newest N rounds" (`netscope history`, the TUI
+# history and services screens) orders the whole log by time; without
+# an index that was a full scan plus a temporary sort -- 2.75 s per
+# call on a million-row log (~8 months of a 30-second monitor), measured
+# -- and with it, a short backward index walk. Purely additive: building
+# the index on the first v0.24 start takes a moment on a large log, and
+# dropping it (`DROP INDEX idx_measurements_time`) would be the complete
+# rollback.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS measurements (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -175,6 +186,9 @@ CREATE TABLE IF NOT EXISTS measurements (
 );
 CREATE INDEX IF NOT EXISTS idx_measurements_target_time
     ON measurements(target, timestamp);
+-- v5: newest-first reads across every target (`latest()`).
+CREATE INDEX IF NOT EXISTS idx_measurements_time
+    ON measurements(timestamp, id);
 
 CREATE TABLE IF NOT EXISTS route_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
