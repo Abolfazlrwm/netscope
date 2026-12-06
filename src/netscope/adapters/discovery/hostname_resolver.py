@@ -15,21 +15,30 @@ optional enrichment the route-analysis use case applies when asked.
 
 DESIGN
 ------
-- ThreadPoolExecutor so the per-hop resolution happens concurrently:
-  a 15-hop route resolves in the time of its slowest hop, not their
-  sum.
-- `socket.gethostbyaddr` inside a daemon-thread pool; the pool is
-  shut down with a bounded wait (`timeout`), so one pathological
-  resolver can only delay the command by the configured timeout, not
-  hang it.
+- A small pool of worker threads resolves hops concurrently: a 15-hop
+  route resolves in the time of its slowest hop, not their sum.
+- ONE deadline (`timeout`) bounds the whole batch. When it passes, the
+  results gathered so far are returned and every lookup still in flight
+  reads as None. The workers are daemon threads, so a lookup stuck in
+  the OS resolver (stdlib `gethostbyaddr` has no timeout parameter) can
+  neither delay the command's output nor block interpreter exit.
+
+  v0.24: the previous ThreadPoolExecutor version could not keep that
+  promise -- leaving its `with` block waits for EVERY submitted lookup,
+  and the per-future timeouts ran one after another -- so on a network
+  with a slow or black-holed reverse resolver, `netscope route` hung for
+  as long as the slowest lookup took, whatever `timeout` said.
 - Never raises: any failure per hop (NXDOMAIN, timeout, no reverse
-  record) simply leaves that hop's hostname as None.
+  record, a broken resolver function) leaves that hop's hostname None.
 """
 
 from __future__ import annotations
 
+import queue
 import socket
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+from collections.abc import Callable
 
 
 def _resolve_one(address: str) -> str | None:
@@ -43,36 +52,63 @@ def _resolve_one(address: str) -> str | None:
 
 
 class HostnameResolver:
-    """Concurrent, bounded-time reverse-DNS resolution for hop
-    addresses. `timeout` bounds the *entire* batch wait, not per-hop
-    DNS timeout (stdlib gethostbyaddr has no timeout parameter; the
-    executor-level deadline is the practical bound)."""
+    """Concurrent, deadline-bounded reverse-DNS resolution for hop
+    addresses. `timeout` bounds the *entire* batch, not each lookup.
 
-    def __init__(self, timeout: float = 4.0, max_workers: int = 16):
+    `resolve` replaces the per-address lookup (tests inject offline
+    doubles); by default the module's `_resolve_one` is used, looked up
+    at call time."""
+
+    def __init__(self, timeout: float = 4.0, max_workers: int = 16, resolve: Callable[[str], str | None] | None = None):
         self._timeout = timeout
-        self._max_workers = max_workers
+        self._max_workers = max(1, max_workers)
+        self._resolve = resolve
+
+    def _lookup(self, address: str) -> str | None:
+        resolve = self._resolve if self._resolve is not None else _resolve_one
+        try:
+            return resolve(address)
+        except Exception:  # noqa: BLE001 -- enrichment must never propagate
+            return None
 
     def resolve_all(self, addresses: list[str | None]) -> dict[str, str | None]:
         """Resolve every non-None address in `addresses` concurrently.
 
-        Returns a mapping address -> hostname (or None where no
-        hostname exists / resolution failed / the batch deadline
-        passed). Deterministic output: every requested address gets a
-        key.
+        Returns a mapping address -> hostname (or None where no hostname
+        exists, resolution failed, or the batch deadline passed first).
+        Deterministic output: every requested address gets a key, in
+        first-seen order.
         """
         unique = list(dict.fromkeys(a for a in addresses if a))
         if not unique:
             return {}
 
         results: dict[str, str | None] = dict.fromkeys(unique)
-        try:
-            with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
-                futures = {pool.submit(_resolve_one, addr): addr for addr in unique}
-                for future, addr in futures.items():
-                    try:
-                        results[addr] = future.result(timeout=self._timeout)
-                    except Exception:  # noqa: BLE001 -- enrichment must never propagate
-                        results[addr] = None
-        except Exception:  # noqa: BLE001 -- a dead pool must not kill a route command
-            return dict.fromkeys(unique)
-        return results
+        lock = threading.Lock()
+        pending: queue.SimpleQueue[str] = queue.SimpleQueue()
+        for address in unique:
+            pending.put(address)
+
+        def worker() -> None:
+            while True:
+                try:
+                    address = pending.get_nowait()
+                except queue.Empty:
+                    return
+                hostname = self._lookup(address)
+                with lock:
+                    results[address] = hostname
+
+        threads = [threading.Thread(target=worker, name="netscope-rdns", daemon=True) for _ in range(min(self._max_workers, len(unique)))]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + self._timeout
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(remaining)
+        with lock:
+            # A snapshot: a lookup that finishes after the deadline must
+            # not mutate the mapping the caller already holds.
+            return dict(results)

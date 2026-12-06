@@ -107,9 +107,17 @@ def test_resolver_resolves_localhost_addresses(monkeypatch):
     assert results["127.0.0.1"] == "localhost"
 
 
-def test_resolver_handles_unresolvable_and_none_addresses():
+def test_resolver_handles_unresolvable_and_none_addresses(monkeypatch):
+    import socket
+
+    def no_ptr(addr):
+        raise socket.herror(1, "Unknown host")
+
+    # TEST-NET-3 (RFC 5737) has no reverse DNS. The OS resolver's real
+    # answer is simulated so the suite stays offline (it used to wait
+    # ~4.5 s on a live lookup); None addresses are skipped.
+    monkeypatch.setattr(socket, "gethostbyaddr", no_ptr)
     resolver = HostnameResolver(timeout=2.0)
-    # TEST-NET-3 (RFC 5737) has no reverse DNS; None addresses are skipped.
     results = resolver.resolve_all([None, "203.0.113.1"])
     assert results["203.0.113.1"] is None
     assert all(k != "None" for k in results)
@@ -220,3 +228,55 @@ def test_windows_route_print_is_decoded_leniently(monkeypatch):
     monkeypatch.setattr(gd.subprocess, "run", fake_run)
     assert _detect_windows() == "10.8.0.1"
     assert captured.get("errors") == "replace"
+
+
+def test_resolver_returns_at_its_deadline_even_when_a_lookup_hangs():
+    """v0.24: one black-holed reverse lookup used to hold `netscope route`
+    for as long as the OS resolver took -- the executor's `with` exit
+    waited for every lookup, whatever `timeout` said."""
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def resolve(address):
+        if address == "198.51.100.1":
+            release.wait(10)  # a lookup the OS resolver never answers in time
+            return "too-late.example"
+        return "fast.example"
+
+    resolver = HostnameResolver(timeout=0.3, resolve=resolve)
+    started = time.monotonic()
+    try:
+        results = resolver.resolve_all(["192.0.2.1", "198.51.100.1"])
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert elapsed < 2.0
+    assert results == {"192.0.2.1": "fast.example", "198.51.100.1": None}
+
+
+def test_a_late_answer_never_mutates_the_returned_mapping():
+    import threading
+    import time
+
+    release = threading.Event()
+    finished = threading.Event()
+
+    def resolve(address):
+        release.wait(10)
+        finished.set()
+        return "late.example"
+
+    results = HostnameResolver(timeout=0.1, resolve=resolve).resolve_all(["192.0.2.9"])
+    release.set()
+    finished.wait(5)
+    time.sleep(0.05)
+    assert results == {"192.0.2.9": None}
+
+
+def test_a_resolver_function_that_raises_reads_as_no_hostname():
+    def broken(address):
+        raise RuntimeError("resolver bug")
+
+    assert HostnameResolver(timeout=1.0, resolve=broken).resolve_all(["192.0.2.1"]) == {"192.0.2.1": None}
