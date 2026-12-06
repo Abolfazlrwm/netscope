@@ -6,6 +6,171 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-07
+
+The audit. Twenty-three releases built a careful product on a test suite
+that never once drove the real probe adapters the way `netscope check`
+does -- every pipeline test injected a fake probe that accepted any call.
+v0.24 is a full engineering pass over the code that the fakes stood in
+for: every finding below was reproduced first, fixed at its root, and
+pinned by a regression test. The headline: **`netscope check <host>`
+crashed on every real run** with the default check set. Also: one bad
+service name bricked `service list` for good; a corrupt GeoLite2 file
+took down every command; two concurrent NetScope processes silently
+erased each other's learned baselines. The suite grew from 1,047 to
+1,272 tests, a new CI job installs every declared dependency floor, and
+three backward-compatible features ride along. The schema moves to v5
+(one additive index).
+
+### Security
+
+- **The hand-written MMDB reader is hardened against corrupt and hostile
+  files**: nesting is capped at 64 levels, pointer-to-pointer chains are
+  rejected (illegal per the spec), every payload is bounds-checked,
+  integer widths and double/float sizes are validated, the search tree
+  must fit in front of the metadata, and every low-level decode failure
+  becomes `MMDBFormatError`. Before, a pointer cycle escaped as
+  `RecursionError` -- and because every command builds the container, one
+  bad file at `~/.netscope/GeoLite2-City.mmdb` crashed all of them,
+  contrary to the README's "a corrupt mmdb falls through, never to a
+  crash". The official `maxminddb` cross-check still matches byte for byte.
+- **Untrusted text is rendered verbatim, never as Rich/Textual markup**:
+  service names, targets, paths, exception messages, DNS answers, redirect
+  URLs, GeoLite2 names and reverse-DNS hostnames (whoever owns a hop's
+  address block chooses its PTR record) are escaped or wrapped in `Text`
+  across the CLI and all six TUI screens. Before, `netscope service add
+  "x[/]" host` raised `MarkupError` after saving the row, so `service list`
+  and `service remove` crashed on every run from then on; `office [vpn]`
+  rendered as `office `; `[link=...]` text could emit terminal hyperlinks.
+- **CSV exports neutralize formula injection**: text cells beginning with
+  `=`, `+`, `-`, `@`, tab or CR are prefixed with an apostrophe (OWASP);
+  numeric cells are untouched.
+
+### Fixed
+
+- **`netscope check` and the TCP/TLS checks work at all.** The TCP/TLS
+  adapters required a `port` option the service-check pipeline never
+  passes, so `check`, `service check` and the TUI's on-demand checks raised
+  `TypeError` whenever tcp or tls was enabled -- which the default check set
+  always is. The adapters now read the port from the target (`host:8443`,
+  `[2001:db8::1]:8443`, URLs) and default to 443; ICMP/DNS get the bare
+  host of a service that names a port. New tests drive the real adapters
+  with only the socket layer faked.
+- **TCP measures connection establishment only**: names are resolved before
+  the clock starts (lookup time used to count as TCP latency); resolution
+  failures are `dns_failure`, not `unknown`; IPv6-only targets and literals
+  are measured (addresses tried IPv4-first, so dual-stack targets read as
+  before); the answering address is recorded (`extra["address"]`).
+- **No false TLS failures on Windows**: the TLS check trusts the system
+  store *plus* certifi -- Python on Windows only sees roots already present
+  locally, so healthy servers failed with `CERTIFICATE_VERIFY_FAILED` while
+  the HTTP check (httpx/certifi) succeeded against the same host. The
+  handshake clock no longer includes building the context.
+- **No false DNS timeouts**: the DNS probe walks the configured nameservers
+  in order instead of trying only the first; a dead virtual-adapter
+  resolver (here: WSL/Hyper-V's 172.18.0.2) no longer fails every DNS check.
+  Unresponsive servers are kept as evidence; NXDOMAIN is never retried
+  elsewhere; a host with no resolver configuration is a failed check, not
+  a crash.
+- **ICMP never fabricates readings**: jitter is `None` (not `0.0`) with
+  fewer than two replies, and RTT bounds are `None` with no reply -- the
+  placeholders used to be learned into the jitter baseline. Unresolvable
+  and invalid ping/traceroute targets are classified `dns_failure`.
+- **Geo/ASN enrichment** resolves the host of `host:port` and URL targets
+  (TCP/TLS/HTTP rows never got geography) and no longer crashes `check` on
+  an invalid hostname (`UnicodeEncodeError`).
+- **Concurrent processes no longer erase each other's baselines.** Every
+  round persisted with `save()`, which deletes all baseline rows and
+  re-inserts one process's in-memory copy; a monitor's learning vanished
+  whenever a concurrent check saved. Rounds now `merge()` only what they
+  observed -- an exact parallel-Welford combination inside a
+  `BEGIN IMMEDIATE` transaction (`MetricBaseline.merge`,
+  `BaselineRepository.merge`).
+- **The schema stamp only moves forward**: opening a database from a newer
+  release re-stamped it as v4; it is now refused, untouched, with an
+  "upgrade netscope" message. Every database-open failure (unwritable
+  directory, corrupt file, future schema) is one clean line (exit 2), and
+  `netscope doctor` still runs and reports it as a failure row.
+- **TUI dashboard rounds are recorded in the measurement log**, like the
+  CLI's -- they were learned into the baseline but never logged.
+- **`netscope history` no longer merges consecutive monitor rounds**: at
+  the default 30-second interval two rounds sat inside the 120-second
+  grouping window and were scored as one.
+- **CLI robustness**: numeric options are validated by the parser
+  (`--limit 0`, `--days 0`, `--seconds 0` and `--interval -1` were
+  tracebacks); config values are type- and range-checked with every
+  problem named at once (an unparsable config crashed every command,
+  `doctor` included); exports are written atomically (temp file + rename,
+  the textfile-collector contract `report --prometheus` is advertised
+  for) and a write failure is one clean line; Ctrl+C exits 130.
+- **The monitor survives an unwritable log**: a failed save prints one
+  line and the loop continues (it used to end with a traceback). File
+  databases use write-ahead logging, so a long `report` read no longer
+  blocks the monitor's writes ("database is locked").
+- **Reverse-DNS enrichment honours its deadline**: `timeout=0.3` used to
+  return after 3.0 s with one hung lookup; it now returns at the deadline.
+- **Gateway detection follows the OS's choice**: Linux honours route
+  flags, mask and metric; Windows picks the lowest-metric active route,
+  ignores persistent routes without relying on translated section headers,
+  and decodes `route print` leniently (a localized code page could raise
+  `UnicodeDecodeError`).
+- **The Windows loopback interface is recognized** (psutil reports no
+  flags there).
+- **Scoring/diagnosis**: a value below a zero-variance baseline's mean is
+  an improvement, never a failure. **Drift**: growth from a zero older
+  median (LAN jitter 0.0 → 20 ms) is degrading, not stable.
+- **Smaller fixes**: the TUI hint now prints `pip install netscope[tui]`
+  with its brackets; explanations round readings to one decimal; TUI
+  workers report failures on screen instead of exiting the app.
+- **Dependencies**: the `tui` extra's floor is `textual>=6.0.0` -- textual
+  1.0–5.3 break the dashboard's screen navigation (bisected; reproduced on
+  the unmodified v0.23 code).
+
+### Added
+
+- **`netscope prune --older-than DAYS [--dry-run] [--vacuum] [--json]`** —
+  explicit, opt-in data retention: deletes measurements and route
+  snapshots older than the window; learned baselines and saved services
+  are never touched; `--vacuum` returns the space to the disk (654,540
+  rows removed and 195.6 MB → 65.5 MB in 5.4 s on a million-row log).
+- **TLS certificate-expiry evidence** — `cert_not_after`,
+  `cert_days_left`, `cert_issuer` from the certificate the handshake
+  verified; `check` warns when a certificate is within 14 days of expiry.
+- **`NETSCOPE_HOME`** — one environment variable relocates the config,
+  database and lookup files (containers, CI, separate profiles); `doctor`
+  names the data directory in use.
+- **A minimum-dependency CI job** installs every declared floor on
+  Python 3.11 (`.github/constraints-min.txt`) and runs the suite.
+
+### Performance
+
+- **A round's independent probes run side by side** (`app/concurrency.py`,
+  the composition root's `round_concurrency` policy): `netscope diagnose`
+  measured 17.8 s → 12.5 s on a network with one unreachable target.
+- **Schema v5 indexes newest-first reads**: `latest(200)` (history, TUI
+  history/services) 2,752 ms → 4.7 ms on a million-row log (~3 months of a
+  30-second monitor); `targets()` 220 ms → 0.4 ms via a loose index scan.
+  The v4 → v5 migration is one additive `CREATE INDEX` (1.3 s once on that
+  log).
+- **Incident evidence is bounded** to one entry per metric: a day-long
+  incident retained 17,268 evidence objects and cost 18.9 ms per round;
+  now 6 objects and 0.01 ms.
+- The test suite is fully offline again (a resolver test performed a live
+  reverse-DNS lookup).
+
+### Changed
+
+- `BaselineRepository` (port and SQLite implementation) gains `merge()`;
+  the app layer persists learning through it. `save()` keeps its
+  documented mirror semantics.
+- The database uses WAL journaling (`-wal`/`-shm` companion files appear
+  next to `netscope.db`).
+- Exit codes: usage, configuration and unusable-database errors exit 2;
+  an export write failure exits 1; Ctrl+C exits 130.
+- Correction: the v0.24 schema-v5 commit message described the
+  million-row benchmark log as "~8 months" of monitoring; it is ~3 months
+  (87 days at 30-second rounds). The measured timings are unaffected.
+
 ## [0.23.0] — 2026-11-29
 
 The front desk. The storefront got its doors in v0.18–v0.21 and its doctor

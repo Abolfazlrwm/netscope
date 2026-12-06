@@ -28,6 +28,22 @@ carry `extra.geo`: `ip`, `country`, `country_code`, `city`, `latitude`,
 refresh rhythm). Unknown addresses and absent databases leave `extra.geo`
 out entirely — no geography is never fabricated.
 
+Probe-specific evidence added in v0.24 (each key is **absent** when the fact is
+unknown — never a placeholder):
+
+| Probe | `extra` key | Meaning |
+|---|---|---|
+| `tcp` | `address` | the IP the connection was actually made to (shows which address family answered; geo/ASN enrichment uses it) |
+| `tls` | `cert_not_after` | the verified certificate's expiry, ISO-8601 UTC |
+| `tls` | `cert_days_left` | whole days of validity left (negative once expired); `check` warns at 14 or fewer |
+| `tls` | `cert_issuer` | the issuing CA's organization (or common name) |
+| `dns` | `nameserver` | the configured nameserver that answered |
+| `dns` | `unresponsive_nameservers` | configured nameservers that were tried first and did not answer |
+| `icmp` | `min_rtt_ms`, `max_rtt_ms` | `null` when no reply arrived (v0.24: no more `0.0` placeholders) |
+
+ICMP `jitter_ms` is `null` when fewer than two replies arrived: jitter is the
+variation *between* replies, and one reply cannot measure it.
+
 ## `diagnose --json` — `report: "diagnose"`
 
 ```json
@@ -73,7 +89,7 @@ The `check` payload plus one field: `service` (the curated name). `target`
 is the saved service's host, and the check set comes from the persisted
 entry — a saved service is checked exactly as it was defined.
 
-## `history --json` — `report: "history"` — `report: "history"`
+## `history --json` — `report: "history"`
 
 ```json
 { "tool": "netscope", "report": "history",
@@ -121,3 +137,16 @@ while all aggregates (`measurements`, `failures`, `mean_latency_ms`,
 `verdict_counts`) always cover the full window. Each row carries the
 measurement's scalars -- since v0.13 that includes `jitter_ms` (the sweep's
 delay variation; `null` for probe types that never report one, never zero).
+
+## `prune --json` — `report: "prune"` (v0.24)
+
+```json
+{ "tool": "netscope", "report": "prune", "dry_run": false,
+  "older_than_days": 90, "cutoff": "2026-09-07T22:42:00+00:00",
+  "measurements": 654540, "route_snapshots": 12,
+  "bytes_before": 195600000, "bytes_after": 65500000 }
+```
+
+`measurements`/`route_snapshots` are what was deleted — or, with
+`"dry_run": true`, what would be. `bytes_before`/`bytes_after` are present only
+with `--vacuum` (`null` otherwise).

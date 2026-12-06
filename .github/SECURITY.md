@@ -14,13 +14,25 @@ before reporting an issue.
 ## Reporting a vulnerability
 
 NetScope is an offline diagnostic CLI: it probes the network you point it at
-and stores results under `~/.netscope/`. It ships no network service and no
-telemetry, so the interesting attack surfaces are limited — but they exist:
+and stores results in its data directory (`~/.netscope/`, or `$NETSCOPE_HOME`).
+It ships no network service and no telemetry, so the interesting attack
+surfaces are limited — but they exist:
 
 - probe targets are parsed from the CLI/config (`http_probe` URL handling,
-  DNS name handling, traceroute packet crafting);
-- the SQLite stores under `~/.netscope/` (path handling, SQL);
-- the ASN database loader (`adapters/lookups.py`) reads a third-party file.
+  DNS name handling, `host:port` parsing in `core/targets.py`, traceroute
+  packet crafting);
+- the SQLite stores in the data directory (path handling, SQL — every value is
+  a bound parameter);
+- the hand-written MaxMind DB reader (`adapters/geoip.py`) and the ASN text
+  loader (`adapters/lookups.py`) parse third-party files;
+- network-controlled text reaches the terminal and exported files: error
+  messages, DNS answers, redirect URLs, reverse-DNS hostnames, GeoLite2 names.
+
+Hardening in place since v0.24: the MMDB reader bounds nesting depth, rejects
+pointer-to-pointer chains and bounds-checks every payload, so a malformed file
+fails closed instead of crashing; untrusted text is rendered verbatim, never
+interpreted as Rich/Textual markup (no style or hyperlink injection); CSV
+exports neutralize spreadsheet formulas; exports are written atomically.
 
 Please report anything that lets a crafted target, config file, or lookup
 database execute code, escape its directory, or exfiltrate data:
