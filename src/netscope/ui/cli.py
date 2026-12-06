@@ -1212,7 +1212,15 @@ def run_monitor_command(
                 sleep(interval)
                 continue
 
-            record_measurements(container, measurements)
+            try:
+                record_measurements(container, measurements)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- a log that is briefly unwritable must not kill the monitor
+                # The round WAS measured -- show it and keep going; only its
+                # log entry is lost, and the line says so (v0.24: a locked or
+                # full database used to end the whole monitor with a traceback).
+                c.print(f"[yellow]round {executed}: measured, but not saved to the log: {escape(str(exc))}[/yellow]")
 
             failed = sum(1 for m in measurements if not m.success)
             c.print(

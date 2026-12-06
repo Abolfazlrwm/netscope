@@ -414,6 +414,8 @@ def create_connection(db_path: Path | str) -> sqlite3.Connection:
     except (OSError, sqlite3.Error) as exc:
         raise DatabaseOpenError(f"cannot open {path}: {exc}") from exc
     try:
+        if str(path) != ":memory:":
+            _enable_wal(conn)
         initialize_database(conn)
     except IncompatibleSchemaError:
         conn.close()  # never leak a connection to a file we refused to open
@@ -425,3 +427,22 @@ def create_connection(db_path: Path | str) -> sqlite3.Connection:
         conn.close()
         raise
     return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> str:
+    """Switch a file database to write-ahead logging; return the journal
+    mode SQLite reports afterwards.
+
+    Why (v0.24): NetScope is routinely several processes over one file --
+    a `monitor` writing every round, the TUI, ad-hoc `report`/`history`
+    reads. In SQLite's default rollback-journal mode a long read blocks
+    every writer until it finishes, so a big `report` could make the
+    monitor's next save fail with "database is locked". In WAL mode
+    readers never block writers, nor writers readers; only writers queue
+    behind each other, and NetScope's writes are tiny. The mode is stored
+    in the file, so this is a no-op after the first open. Where WAL is
+    unavailable (some network filesystems) SQLite simply keeps the
+    previous mode, which is what this then reports -- never an error.
+    """
+    (mode,) = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    return str(mode)

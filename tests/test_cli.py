@@ -1822,3 +1822,24 @@ def test_ctrl_c_mid_command_exits_130_without_a_traceback(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exit_info:
         main()
     assert exit_info.value.code == 130
+
+
+def test_monitor_keeps_running_when_the_log_cannot_be_written(capsys):
+    """v0.24: record_measurements sat outside the monitor's "one bad round
+    must not kill the monitor" guard, so a locked or full database ended
+    the whole loop with a traceback."""
+
+    class _UnwritableLog:
+        def save(self, measurement):
+            raise RuntimeError("database is locked")
+
+    def round_runner(_container, _config, _gateway):
+        measurement = RawMeasurement(probe_type=ProbeType.ICMP, target="1.1.1.1", success=True, latency_ms=9.0)
+        return [measurement], ExperienceEvent(timestamp=datetime.now(UTC), score=95.0, level=ExperienceLevel.EXCELLENT), None
+
+    container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=_UnwritableLog())
+    code = run_monitor_command(container, NetScopeConfig(), interval=0.01, rounds=3, gateway=None, sleep=lambda s: None, round_runner=round_runner)
+    out = _flat(capsys.readouterr().out)
+    assert code == 0
+    assert out.count("measured, but not saved to the log") == 3
+    assert out.count("score  95.0") == 3 or out.count("score 95.0") == 3  # every round still shown

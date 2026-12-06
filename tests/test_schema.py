@@ -557,3 +557,39 @@ def test_an_unusable_location_raises_database_open_error(tmp_path):
     blocker.write_text("a file where the data directory should be")
     with pytest.raises(DatabaseOpenError, match="cannot open"):
         create_connection(blocker / "netscope.db")
+
+
+# ---------------------------------------------------------------------------
+# v0.24: write-ahead logging -- concurrent readers never block the monitor
+# ---------------------------------------------------------------------------
+
+
+def test_file_databases_use_write_ahead_logging(tmp_path):
+    conn = create_connection(tmp_path / "wal.db")
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    conn.close()
+
+
+def test_in_memory_databases_are_left_alone():
+    conn = create_connection(":memory:")
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "memory"
+    conn.close()
+
+
+def test_an_open_read_transaction_no_longer_blocks_a_writer(tmp_path):
+    """A long `report` read holds its snapshot while the monitor saves a
+    round. In rollback-journal mode the writer's commit waits for the
+    reader and fails with "database is locked"; in WAL mode it commits."""
+    path = tmp_path / "busy.db"
+    reader = create_connection(path)
+    writer = create_connection(path)
+    writer.execute("PRAGMA busy_timeout = 200")  # fail fast if it were going to block
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM measurements").fetchone()  # snapshot held open
+    writer.execute("INSERT INTO measurements (probe_type, target, timestamp, success) VALUES ('icmp', 'gw', '2026-12-01T00:00:00+00:00', 1)")
+    writer.commit()  # raised sqlite3.OperationalError ("database is locked") before WAL
+    assert reader.execute("SELECT COUNT(*) FROM measurements").fetchone()[0] == 0  # the reader keeps its consistent snapshot
+    reader.execute("COMMIT")
+    assert reader.execute("SELECT COUNT(*) FROM measurements").fetchone()[0] == 1
+    reader.close()
+    writer.close()
