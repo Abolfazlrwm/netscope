@@ -31,7 +31,10 @@ dependencies = [
 
 [project.optional-dependencies]
 tui = [
-    "textual>=1.0.0",   # MIT - terminal UI dashboard
+    # MIT - terminal UI dashboard. Floor verified by the minimum-dependency
+    # CI job: textual 1.0-5.3 break the dashboard's screen navigation
+    # (the "e" key lands on the route screen), 6.0.0 passes the whole TUI suite.
+    "textual>=6.0.0",
 ]
 dev = [
     "pytest>=8.0.0",
@@ -39,7 +42,7 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "ruff>=0.6.0",
     "mypy>=1.11.0",
-    "textual>=1.0.0",   # for TUI smoke tests
+    "textual>=6.0.0",   # for TUI smoke tests (same floor as the tui extra)
 ]
 
 [project.urls]
