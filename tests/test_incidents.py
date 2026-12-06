@@ -290,3 +290,41 @@ def test_incidents_module_only_imports_stdlib_and_core_models():
         "netscope.core.baseline",
     ):
         assert forbidden not in full_paths
+
+
+# ---------------------------------------------------------------------------
+# v0.24: incident evidence stays bounded however long the incident lasts
+# ---------------------------------------------------------------------------
+
+
+def test_a_long_incident_keeps_one_evidence_entry_per_metric():
+    """Every round carries NEW Evidence objects (each points at that
+    round's measurement), so the old append-if-not-present union grew by
+    every round's evidence for the incident's whole life."""
+    incident = None
+    for i in range(200):
+        evidence = [
+            Evidence(metric="dns_latency", tested=True, observed_value=200.0 + i, severity=Severity.WARNING),
+            Evidence(metric="destination_latency", tested=True, observed_value=300.0 + i, severity=Severity.CRITICAL),
+        ]
+        rounds = [_problem_round(i * 3 + k, evidence=evidence) for k in range(3)]
+        incident = detect_incident(rounds, incident, target="1.1.1.1")
+    assert incident is not None
+    assert [e.metric for e in incident.evidence] == ["dns_latency", "destination_latency"]
+
+
+def test_each_metric_keeps_its_worst_observation_and_severity_stays_sticky():
+    critical = _evidence(metric="gateway_latency", severity=Severity.CRITICAL)
+    later_warning = Evidence(metric="gateway_latency", tested=True, observed_value=40.0, severity=Severity.WARNING)
+    opened = detect_incident([_problem_round(i, evidence=[critical]) for i in range(3)], target="gw")
+    updated = detect_incident([_problem_round(i, evidence=[later_warning]) for i in range(3, 6)], existing_incident=opened, target="gw")
+    assert updated.evidence == [critical]  # the worst observation is what the incident remembers
+    assert updated.severity == Severity.CRITICAL
+
+
+def test_an_equally_severe_newer_observation_replaces_the_older_one():
+    first = Evidence(metric="dns_latency", tested=True, observed_value=150.0, severity=Severity.CRITICAL)
+    newer = Evidence(metric="dns_latency", tested=True, observed_value=180.0, severity=Severity.CRITICAL)
+    opened = detect_incident([_problem_round(i, evidence=[first]) for i in range(3)], target="1.1.1.1")
+    updated = detect_incident([_problem_round(i, evidence=[newer]) for i in range(3, 6)], existing_incident=opened, target="1.1.1.1")
+    assert updated.evidence == [newer]
