@@ -511,7 +511,13 @@ def run_measurement_round(
 
     observe_measurements(baseline, measurements)
     if container.baseline_repository is not None:
-        container.baseline_repository.save(baseline)
+        # Persist only what THIS round learned, merged into whatever is
+        # stored now -- never the whole in-memory copy, which would wipe
+        # out everything other NetScope processes learned since this one
+        # loaded its baseline (BaselineRepository.merge, v0.24).
+        learned = UserBaseline()
+        observe_measurements(learned, measurements)
+        container.baseline_repository.merge(learned)
 
     return measurements, experience, diagnosis
 
@@ -864,7 +870,10 @@ def run_speed_test(
             )
         baseline.observe_throughput(resolved_url, float(mbps))
         if container.baseline_repository is not None:
-            container.baseline_repository.save(baseline)
+            # Merge this one run in; never overwrite concurrent learning (v0.24).
+            learned = UserBaseline()
+            learned.observe_throughput(resolved_url, float(mbps))
+            container.baseline_repository.merge(learned)
     return measurement
 
 

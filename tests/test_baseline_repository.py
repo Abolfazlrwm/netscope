@@ -187,3 +187,114 @@ def test_saving_an_empty_jitter_store_clears_old_rows(tmp_path):
     repository.save(UserBaseline())
 
     assert repository.load().jitter == {}
+
+
+# ---------------------------------------------------------------------------
+# v0.24: merge() -- concurrent learners never overwrite each other
+# ---------------------------------------------------------------------------
+
+
+def _delta(target: str, values: list[float]) -> UserBaseline:
+    delta = UserBaseline()
+    for value in values:
+        delta.observe_latency(target, value)
+    return delta
+
+
+def test_merge_into_an_empty_database_stores_the_delta(repo):
+    repo.merge(_delta("1.1.1.1", [10.0, 12.0]))
+    stored = repo.load().latency["1.1.1.1"]
+    assert stored.count == 2 and stored.mean == pytest.approx(11.0)
+
+
+def test_successive_merges_equal_one_sequential_observation(repo):
+    values = [10.0, 12.0, 11.5, 9.8, 10.9, 13.2]
+    repo.merge(_delta("gw", values[:2]))
+    repo.merge(_delta("gw", values[2:5]))
+    repo.merge(_delta("gw", values[5:]))
+    sequential = MetricBaseline()
+    for value in values:
+        sequential.update(value)
+    stored = repo.load().latency["gw"]
+    assert stored.count == sequential.count
+    assert stored.mean == pytest.approx(sequential.mean)
+    assert stored._m2 == pytest.approx(sequential._m2)
+
+
+def test_two_processes_learning_concurrently_lose_nothing(tmp_path):
+    """The reproduced data loss: process A (a monitor) and process B (an
+    ad-hoc check) each load the baseline at start-up. Under save() the
+    second writer wiped the first's target out entirely; under merge()
+    both survive with every sample counted."""
+    db = tmp_path / "shared.db"
+    process_a = BaselineRepository.open(db)
+    process_b = BaselineRepository.open(db)
+    process_a.load()
+    process_b.load()
+    process_a.merge(_delta("monitored.example", [20.0] * 10))
+    process_b.merge(_delta("other.example", [50.0]))
+    process_b.merge(_delta("monitored.example", [22.0]))  # B also measured A's target
+    stored = BaselineRepository.open(db).load()
+    assert set(stored.latency) == {"monitored.example", "other.example"}
+    assert stored.latency["monitored.example"].count == 11
+    process_a.close()
+    process_b.close()
+
+
+def test_merge_never_touches_targets_the_delta_does_not_mention(repo):
+    seed = UserBaseline()
+    seed.observe_latency("kept", 5.0)
+    seed.observe_throughput("https://speed.example/", 80.0)
+    seed.observe_jitter("kept", 1.0)
+    repo.save(seed)
+    repo.merge(_delta("new", [7.0]))
+    loaded = repo.load()
+    assert loaded.latency["kept"].count == 1
+    assert loaded.throughput["https://speed.example/"].count == 1
+    assert loaded.jitter["kept"].count == 1
+
+
+def test_merge_covers_throughput_and_jitter_tables(repo):
+    delta = UserBaseline()
+    delta.observe_throughput("https://speed.example/", 90.0)
+    delta.observe_jitter("gw", 2.0)
+    repo.merge(delta)
+    repo.merge(delta)
+    loaded = repo.load()
+    assert loaded.throughput["https://speed.example/"].count == 2
+    assert loaded.jitter["gw"].count == 2
+
+
+def test_a_failed_merge_rolls_back_completely(repo):
+    import sqlite3
+
+    delta = _delta("good", [10.0])
+    broken = MetricBaseline()
+    broken.count, broken.mean = 1, None  # NOT NULL violation on the second row
+    delta.latency["broken"] = broken
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.merge(delta)
+    assert repo.load().latency == {}  # the first row did not slip through
+    repo.merge(_delta("good", [10.0]))  # and the connection is usable afterwards
+    assert repo.load().latency["good"].count == 1
+
+
+def test_concurrent_merges_from_separate_connections_count_every_sample(tmp_path):
+    import threading
+
+    db = tmp_path / "threads.db"
+    BaselineRepository.open(db).close()  # create the schema once up front
+    rounds = 60
+
+    def learner():
+        repository = BaselineRepository.open(db)
+        for _ in range(rounds):
+            repository.merge(_delta("shared", [1.0]))
+        repository.close()
+
+    threads = [threading.Thread(target=learner) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert BaselineRepository.open(db).load().latency["shared"].count == 3 * rounds

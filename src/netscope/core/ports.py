@@ -240,6 +240,19 @@ class BaselineRepository(Protocol):
 
     def load(self) -> UserBaseline: ...
 
+    def merge(self, delta: UserBaseline) -> None:
+        """Fold `delta` -- a UserBaseline holding only NEW observations --
+        into the stored state atomically (v0.24).
+
+        `save()` mirrors one in-memory copy and is last-writer-wins: with
+        several NetScope processes sharing one installation (a monitor
+        loop, the TUI, ad-hoc checks), each save discarded what the others
+        had learned since it loaded. `merge()` combines instead of
+        replacing -- exactly (parallel Welford), touching only the
+        targets `delta` mentions -- so concurrent learners lose nothing.
+        It is what the app layer uses to persist learning."""
+        ...
+
 
 @runtime_checkable
 class ServiceRepository(Protocol):

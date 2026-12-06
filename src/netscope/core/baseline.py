@@ -72,6 +72,29 @@ class MetricBaseline:
     def is_anomalous(self, value: float, sigma_threshold: float = 2.5) -> bool:
         return self.deviation_sigma(value) >= sigma_threshold
 
+    def merge(self, other: MetricBaseline) -> None:
+        """Fold another, independently-accumulated tracker into this one.
+
+        Chan, Golub & LeVeque's parallel combination of Welford states:
+        merging the states of two disjoint sample sets yields the same
+        count/mean/m2 as observing every sample through `update()` in
+        sequence (up to floating-point rounding) -- so learning can be
+        accumulated separately and combined later without losing a
+        single observation. This is what lets two NetScope processes
+        (a `monitor` loop and an ad-hoc `check`, say) both persist what
+        they learned without one overwriting the other (v0.24).
+        """
+        if other.count == 0:
+            return
+        if self.count == 0:
+            self.count, self.mean, self._m2 = other.count, other.mean, other._m2
+            return
+        total = self.count + other.count
+        delta = other.mean - self.mean
+        self.mean += delta * other.count / total
+        self._m2 += other._m2 + delta * delta * self.count * other.count / total
+        self.count = total
+
 
 # A speed test whose median lands within this percentage of the learned
 # mean counts as "as usual"; beyond it, "slower/faster than usual". Wide
@@ -149,6 +172,25 @@ class UserBaseline:
 
     def throughput_deviation_sigma(self, target: str, mbps: float) -> float:
         return self._get(self.throughput, target).deviation_sigma(mbps)
+
+    def stores(self) -> dict[str, dict[str, MetricBaseline]]:
+        """Every per-target store by name -- the one place that knows the
+        full set, so merging and persistence can never forget one."""
+        return {
+            "latency": self.latency,
+            "packet_loss": self.packet_loss,
+            "throughput": self.throughput,
+            "jitter": self.jitter,
+        }
+
+    def merge(self, other: UserBaseline) -> None:
+        """Fold every per-target tracker of `other` into this baseline
+        (see `MetricBaseline.merge`); targets only `other` knows are
+        added, targets only this baseline knows are left untouched."""
+        mine = self.stores()
+        for name, store in other.stores().items():
+            for target, metric in store.items():
+                self._get(mine[name], target).merge(metric)
 
 
 def compare_throughput(

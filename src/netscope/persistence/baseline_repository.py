@@ -36,6 +36,23 @@ mirror of the passed-in `UserBaseline`, not an append log -- baseline
 `UserBaseline.observe_*`, and `save()` persists the resulting state.
 This keeps `save()` idempotent and makes load/save round-trips exact.
 
+MERGE SEMANTICS (v0.24) -- what the app layer uses
+--------------------------------------------------
+`save()` is last-writer-wins, which is only safe for a single writer.
+NetScope is not a single writer in practice: a `monitor` loop, the TUI
+and ad-hoc `check`/`speed` runs share one database, each loads the
+baseline when it starts, and each used to `save()` its whole in-memory
+copy -- so every save silently discarded whatever the other processes
+had learned since that process started, and deleted targets it had
+never seen. `merge(delta)` instead folds ONLY the new observations
+(`delta`, a UserBaseline holding just this round's samples) into
+whatever is stored now, using the exact parallel-Welford combination
+(`MetricBaseline.merge`), inside one `BEGIN IMMEDIATE` transaction --
+the database write lock is taken before the rows are read, so two
+merges can never interleave their read-modify-write. Concurrent
+learners therefore lose nothing, and the stored state is exactly what
+observing every sample in one process would have produced.
+
 WHAT THIS MODULE DOES NOT DO
 ----------------------------
 - Never observes new measurements itself -- persistence only. Turning a
@@ -148,5 +165,62 @@ class BaselineRepository:
                 jitter_rows,
             )
 
+    def merge(self, delta: UserBaseline) -> None:
+        """Fold `delta`'s trackers into the stored baseline atomically --
+        see the module docstring's MERGE SEMANTICS. Rows `delta` does not
+        mention are never touched, so learning recorded by another
+        process since this one loaded its baseline survives."""
+        rows = [
+            (target, metric_type, metric)
+            for metric_type, store in (("latency", delta.latency), ("packet_loss", delta.packet_loss))
+            for target, metric in store.items()
+        ]
+        throughput = list(delta.throughput.items())
+        jitter = list(delta.jitter.items())
+        if not (rows or throughput or jitter):
+            return
+        with self._lock:
+            conn = self._conn
+            # Take the write lock BEFORE reading: a deferred transaction
+            # would let another process write between our SELECT and our
+            # UPSERT and have its update silently overwritten.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for target, metric_type, metric in rows:
+                    row = conn.execute(
+                        "SELECT count, mean, m2 FROM metric_baselines WHERE target = ? AND metric_type = ?",
+                        (target, metric_type),
+                    ).fetchone()
+                    merged = _combined(row, metric)
+                    conn.execute(
+                        "INSERT INTO metric_baselines (target, metric_type, count, mean, m2) VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT(target, metric_type) DO UPDATE SET count = excluded.count, mean = excluded.mean, m2 = excluded.m2",
+                        (target, metric_type, merged.count, merged.mean, merged._m2),
+                    )
+                # The table name is interpolated, but only ever from this
+                # fixed pair of literals -- never from data; every value
+                # travels as a bound parameter.
+                for table, store in (("throughput_baselines", throughput), ("jitter_baselines", jitter)):
+                    for target, metric in store:
+                        row = conn.execute(f"SELECT count, mean, m2 FROM {table} WHERE target = ?", (target,)).fetchone()
+                        merged = _combined(row, metric)
+                        conn.execute(
+                            f"INSERT INTO {table} (target, count, mean, m2) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(target) DO UPDATE SET count = excluded.count, mean = excluded.mean, m2 = excluded.m2",
+                            (target, merged.count, merged.mean, merged._m2),
+                        )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
     def close(self) -> None:
         self._conn.close()
+
+
+def _combined(row: sqlite3.Row | None, delta: MetricBaseline) -> MetricBaseline:
+    """The stored tracker (or a fresh one when the row does not exist
+    yet) with `delta` folded in."""
+    stored = _row_to_metric_baseline(row) if row is not None else MetricBaseline()
+    stored.merge(delta)
+    return stored
