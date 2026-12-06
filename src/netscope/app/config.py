@@ -57,7 +57,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeGuard
 
-DEFAULT_CONFIG_PATH = Path.home() / ".netscope" / "config.toml"
+from netscope.app import paths
+
+# The config file inside the data directory -- ~/.netscope unless the
+# NETSCOPE_HOME environment variable moves it (app/paths.py, v0.24).
+DEFAULT_CONFIG_PATH = paths.config_path()
 
 # The only NetScopeConfig fields load_config() will accept from a TOML
 # file -- an unrecognized key is ignored (see load_config's docstring)

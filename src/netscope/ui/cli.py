@@ -72,6 +72,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
+from netscope.app import paths
 from netscope.app.config import ConfigError, NetScopeConfig, load_config
 from netscope.app.container import Container, StorageUnavailableError, build_container, configure_logging
 from netscope.app.doctor import run_doctor
@@ -452,7 +453,7 @@ def run_diagnose_command(
     c.print(diagnosis_panel(diagnosis))
     if resolved_gateway is None:
         c.print(
-            "[dim]Tip: no gateway probed -- pass --gateway auto (or set gateway in ~/.netscope/config.toml) "
+            f"[dim]Tip: no gateway probed -- pass --gateway auto (or set gateway in {escape(str(paths.config_path()))}) "
             "to localize Wi-Fi/router vs. ISP issues.[/dim]"
         )
     c.print()
@@ -708,7 +709,7 @@ def run_route_command(
     c.print(route_table(snapshot.hops, title=f"Route to {target} ({hop_count} hop{'s' if hop_count != 1 else ''})"))
     c.print(
         f"  [dim]ASN data: {'available' if container.asn_lookup is not None else 'not configured'} "
-        f"(drop an ASN database at ~/.netscope/ipasn.dat to enable AS numbers)[/dim]"
+        f"(drop an ASN database at {escape(str(paths.ipasn_path()))} to enable AS numbers)[/dim]"
     )
 
     c.print(f"Route stability: {escape(route_stability_summary(result.churn, result.prior_runs))}")
@@ -773,7 +774,7 @@ def run_history_command(
 
     c = console()
     if not rounds:
-        c.print("No history yet -- run [bold]netscope diagnose[/bold] first; every round is saved locally in ~/.netscope/netscope.db")
+        c.print(f"No history yet -- run [bold]netscope diagnose[/bold] first; every round is saved locally in {escape(str(paths.database_path()))}")
         return 0
 
     from rich.table import Table as RichTable

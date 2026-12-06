@@ -71,6 +71,7 @@ from netscope.adapters.discovery.network_discovery import PsutilNetworkDiscovery
 from netscope.adapters.geoip import GeoLookupUnavailableError, MaxMindAsnLookup, MaxMindGeoLookup, TargetIpResolver
 from netscope.adapters.lookups import AsnLookupAdapter
 from netscope.adapters.probes.registry import ProbeRegistry
+from netscope.app import paths
 from netscope.app.config import NetScopeConfig
 from netscope.core.baseline import UserBaseline
 from netscope.core.discovery import DiscoveryProvider
@@ -88,9 +89,12 @@ from netscope.persistence.service_repository import ServiceRepository
 # regardless of what else is configured in the process.
 _NETSCOPE_PACKAGES = ("netscope.core", "netscope.adapters", "netscope.persistence", "netscope.app", "netscope.ui")
 
-DEFAULT_ASN_DB_PATH = Path.home() / ".netscope" / "ipasn.dat"
-DEFAULT_ASN_MMDB_PATH = Path.home() / ".netscope" / "GeoLite2-ASN.mmdb"
-DEFAULT_GEO_DB_PATH = Path.home() / ".netscope" / "GeoLite2-City.mmdb"
+# Everything below lives in the data directory: ~/.netscope unless the
+# NETSCOPE_HOME environment variable moves it (app/paths.py, v0.24).
+DEFAULT_DATABASE_PATH = paths.database_path()
+DEFAULT_ASN_DB_PATH = paths.ipasn_path()
+DEFAULT_ASN_MMDB_PATH = paths.asn_mmdb_path()
+DEFAULT_GEO_DB_PATH = paths.geo_db_path()
 
 # Probes per round that run side by side in the real wiring: a diagnose
 # round has four independent probes and a service check five, so five
@@ -238,10 +242,10 @@ def build_container(
     route_repository: RouteRepository | None = None
     if with_storage:
         try:
-            measurement_repository = MeasurementRepository.open()
-            baseline_repository = BaselineRepository.open() if with_baseline_persistence else None
-            service_repository = ServiceRepository.open()
-            route_repository = RouteRepository.open()
+            measurement_repository = MeasurementRepository.open(DEFAULT_DATABASE_PATH)
+            baseline_repository = BaselineRepository.open(DEFAULT_DATABASE_PATH) if with_baseline_persistence else None
+            service_repository = ServiceRepository.open(DEFAULT_DATABASE_PATH)
+            route_repository = RouteRepository.open(DEFAULT_DATABASE_PATH)
         except DatabaseOpenError as exc:
             raise StorageUnavailableError(str(exc)) from exc
     return Container(

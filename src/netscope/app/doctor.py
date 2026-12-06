@@ -46,6 +46,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from pathlib import Path
 
+from netscope.app import paths
 from netscope.app.config import DEFAULT_CONFIG_PATH, NetScopeConfig, validate_config_data
 from netscope.app.container import Container
 from netscope.app.gateway import AUTO_SENTINEL, resolve_gateway
@@ -132,13 +133,12 @@ def _default_raw_icmp_test() -> bool:
         return False
 
 
-def _enrichment_paths(config: NetScopeConfig, home_dir: Path) -> list[tuple[str, Path]]:
+def _enrichment_paths(config: NetScopeConfig, netscope_dir: Path) -> list[tuple[str, Path]]:
     """The optional enrichment files the doctor inspects, with the same
     paths the container's wiring uses: the config's explicit override
-    wins, else the standard ~/.netscope location. `home_dir` is
-    injectable so tests point the doctor at a temporary home instead of
-    the developer's real one."""
-    netscope_dir = home_dir / ".netscope"
+    wins, else the data directory (~/.netscope, or $NETSCOPE_HOME).
+    `netscope_dir` is injectable so tests point the doctor at a temporary
+    directory instead of the developer's real one."""
     city = Path(config.geo_db_path) if config.geo_db_path else netscope_dir / "GeoLite2-City.mmdb"
     asn = Path(config.asn_db_path) if config.asn_db_path else netscope_dir / "GeoLite2-ASN.mmdb"
     return [
@@ -296,7 +296,7 @@ def _dns_check(container: Container, config: NetScopeConfig) -> DoctorCheck:
     )
 
 
-def _geoip_check(config: NetScopeConfig, home_dir: Path, now: datetime) -> DoctorCheck:
+def _geoip_check(config: NetScopeConfig, netscope_dir: Path, now: datetime) -> DoctorCheck:
     """The optional enrichment files, judged by the same rules the
     container's wiring follows: absent is the documented normal (named
     as off), present gets its age cited, and only age past MaxMind's
@@ -305,7 +305,7 @@ def _geoip_check(config: NetScopeConfig, home_dir: Path, now: datetime) -> Docto
     fail the install."""
     present: list[str] = []
     stale: list[str] = []
-    for label, path in _enrichment_paths(config, home_dir):
+    for label, path in _enrichment_paths(config, netscope_dir):
         if not path.exists():
             continue
         age_days = max(0, (now - datetime.fromtimestamp(path.stat().st_mtime, tz=now.tzinfo)).days)
@@ -359,7 +359,9 @@ def run_doctor(
     relocate what the doctor reads.
     """
     now = now if now is not None else utcnow()
-    home = home_dir if home_dir is not None else Path.home()
+    # A test's injected home keeps its ~/.netscope layout; otherwise the
+    # real data directory, which NETSCOPE_HOME may have moved (v0.24).
+    netscope_dir = home_dir / ".netscope" if home_dir is not None else paths.data_dir()
     config_file = config_path if config_path is not None else DEFAULT_CONFIG_PATH
     gateway_lookup = gateway_lookup if gateway_lookup is not None else (lambda: resolve_gateway(AUTO_SENTINEL, config))
     raw_icmp_test = raw_icmp_test if raw_icmp_test is not None else _default_raw_icmp_test
@@ -374,14 +376,15 @@ def run_doctor(
         DoctorCheck(
             "environment",
             _STATUS_OK,
-            f"netscope {ns_version} on Python {_platform.python_version()} ({_platform.system()} {_platform.release()})",
+            f"netscope {ns_version} on Python {_platform.python_version()} ({_platform.system()} {_platform.release()}); "
+            f"data directory {netscope_dir}" + (" (from NETSCOPE_HOME)" if home_dir is None and paths.data_dir_source() == paths.ENV_VAR else ""),
         ),
         _config_check(config_file),
         _database_check(container, database_error),
         _gateway_check(config, gateway_lookup),
         _icmp_check(platform_name, raw_icmp_test),
         _dns_check(container, config),
-        _geoip_check(config, home, now),
+        _geoip_check(config, netscope_dir, now),
     )
     return DoctorReport(
         checks=checks,
