@@ -46,7 +46,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from pathlib import Path
 
-from netscope.app.config import DEFAULT_CONFIG_PATH, NetScopeConfig
+from netscope.app.config import DEFAULT_CONFIG_PATH, NetScopeConfig, validate_config_data
 from netscope.app.container import Container
 from netscope.app.gateway import AUTO_SENTINEL, resolve_gateway
 from netscope.core.models import ProbeType, utcnow
@@ -167,6 +167,13 @@ def _config_check(config_path: Path) -> DoctorCheck:
             data = tomllib.load(f)
     except tomllib.TOMLDecodeError as exc:
         return DoctorCheck("config", _STATUS_FAIL, f"config file exists but is not valid TOML: {exc}")
+    except OSError as exc:
+        return DoctorCheck("config", _STATUS_FAIL, f"config file exists but cannot be read: {exc.strerror or exc}")
+    problems = validate_config_data(data)
+    if problems:
+        # v0.24: the loader refuses these values, so every other command
+        # stops with this same message until the file is fixed.
+        return DoctorCheck("config", _STATUS_FAIL, "config parses, but " + "; ".join(problems) + " -- other commands refuse to run until it is fixed")
     unknown = sorted(set(data) - NetScopeConfig.__dataclass_fields__.keys())
     if unknown:
         return DoctorCheck(

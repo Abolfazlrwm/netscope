@@ -1739,3 +1739,78 @@ def test_the_doctor_still_runs_and_reports_an_unusable_database(monkeypatch, cap
     payload = json.loads(capsys.readouterr().out)
     database = next(check for check in payload["checks"] if check["name"] == "database")
     assert database["status"] == "fail" and "schema v9" in database["detail"]
+
+
+# ---------------------------------------------------------------------------
+# v0.24: numeric arguments are validated by the parser, not by a traceback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["history", "--limit", "0"],
+        ["history", "--limit", "-3"],
+        ["drift", "example.com", "--days", "0"],
+        ["report", "--days", "0"],
+        ["monitor", "--interval", "-1"],
+        ["monitor", "--interval", "0"],
+        ["monitor", "--interval", "nan"],
+        ["monitor", "--rounds", "-1"],
+        ["monitor", "--drift-every", "-2"],
+        ["speed", "--seconds", "0"],
+        ["speed", "--seconds", "inf"],
+    ],
+)
+def test_out_of_range_numbers_are_usage_errors(argv, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        build_arg_parser().parse_args(argv)
+    assert exit_info.value.code == 2
+    assert "must be" in capsys.readouterr().err
+
+
+def test_valid_numbers_still_parse():
+    args = build_arg_parser().parse_args(["monitor", "--interval", "2.5", "--rounds", "0", "--drift-every", "0"])
+    assert (args.interval, args.rounds, args.drift_every) == (2.5, 0, 0)
+
+
+def test_an_invalid_config_is_a_clean_error_for_ordinary_commands(monkeypatch, capsys, tmp_path):
+    import netscope.ui.cli as cli_module
+    from netscope.app.config import ConfigError
+    from netscope.ui.cli import main
+
+    def broken_config():
+        raise ConfigError(tmp_path / "config.toml", ['bandwidth_seconds must be a positive number (got "fast")'])
+
+    monkeypatch.setattr(cli_module, "load_config", broken_config)
+    monkeypatch.setattr("sys.argv", ["netscope", "speed"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 2
+    assert "bandwidth_seconds must be a positive number" in capsys.readouterr().out
+
+
+def test_report_to_a_missing_directory_is_a_clean_error(tmp_path, capsys):
+    from netscope.ui.cli import run_report_command
+
+    repo = MeasurementRepository.open(":memory:")
+    container, _probes = _fake_container(measurement_repository=repo)
+    code = run_report_command(container, out=str(tmp_path / "missing" / "week.md"))
+    assert code == 1
+    assert "cannot write" in capsys.readouterr().out
+
+
+def test_ctrl_c_mid_command_exits_130_without_a_traceback(monkeypatch, capsys):
+    import netscope.ui.cli as cli_module
+    from netscope.ui.cli import main
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_module, "load_config", lambda: NetScopeConfig())
+    monkeypatch.setattr(cli_module, "build_container", lambda **kwargs: Container(probe_registry=ProbeRegistry(probes={})))
+    monkeypatch.setattr(cli_module, "run_diagnose_command", interrupted)
+    monkeypatch.setattr("sys.argv", ["netscope", "diagnose"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 130

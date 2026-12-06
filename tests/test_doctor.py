@@ -432,3 +432,10 @@ def test_a_database_that_cannot_be_opened_is_a_failure_row(tmp_path):
     assert database.status == "fail"
     assert "schema v9" in database.detail
     assert report.has_failures is True
+
+
+def test_a_config_value_of_the_wrong_type_is_a_failure_row(tmp_path):
+    report = _run_doctor(_container(None), tmp_path, config_content='bandwidth_seconds = "fast"\n')
+    config_row = _check(report, "config")
+    assert config_row.status == "fail"
+    assert "bandwidth_seconds must be a positive number" in config_row.detail
