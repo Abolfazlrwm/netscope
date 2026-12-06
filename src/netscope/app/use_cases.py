@@ -110,6 +110,7 @@ from netscope.core.models import (
 from netscope.core.ports import Probe
 from netscope.core.routing import RouteChurnResult, analyze_route_churn
 from netscope.core.scoring import score_measurements
+from netscope.core.targets import host_of
 
 
 def enrich_with_geo(measurements: list[RawMeasurement], container: Container) -> None:
@@ -244,8 +245,24 @@ def run_service_checks(service: Service, container: Container) -> list[RawMeasur
     that comes back with partial loss gets its confirmation sweeps and
     reports the merged window, so a saved service's check never reads a
     one-off stray drop as a property of the link.
+
+    Per-probe targets (v0.24): ICMP and DNS address a host, so they get
+    the bare host even when the service names a port or a URL
+    (`example.com:8443` pings `example.com`); TCP, TLS and HTTP get the
+    target as written, so a named port reaches the probes that use one.
     """
-    return [run_with_loss_confirmation(container.probe_registry.get(probe_type), service.host) for probe_type in service.enabled_checks]
+    return [
+        run_with_loss_confirmation(container.probe_registry.get(probe_type), _target_for(probe_type, service.host))
+        for probe_type in service.enabled_checks
+    ]
+
+
+def _target_for(probe_type: ProbeType, host: str) -> str:
+    """The target string `probe_type` is handed for a service on `host`
+    (see run_service_checks' docstring)."""
+    if probe_type in (ProbeType.ICMP, ProbeType.DNS):
+        return host_of(host)
+    return host
 
 
 def diagnose_service(

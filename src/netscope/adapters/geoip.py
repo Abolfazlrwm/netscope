@@ -84,6 +84,7 @@ from typing import Any
 from netscope.core.asn import AsnInfo
 from netscope.core.geo import GeoInfo, Place, place_distance_km
 from netscope.core.models import utcnow
+from netscope.core.targets import host_of
 
 # The metadata section marker -- the metadata map begins immediately
 # after its LAST occurrence in the file (the spec requires searching
@@ -680,12 +681,23 @@ def resolve_target_ip(target: str, extra: dict | None = None) -> str | None:
     `TargetIpResolver.resolve` is the container-injected entry point;
     this function is its implementation and the unit-test surface.
     """
-    candidate = target.strip()
+    # The host part of the target: TCP/TLS measurements are recorded as
+    # `host:port` and HTTP ones as URLs, and neither string resolves as
+    # written (before v0.24 those rows silently never got geography).
+    candidate = host_of(target)
     try:
         return str(ipaddress.ip_address(candidate))
     except ValueError:
         pass
     if extra:
+        # The address the probe actually connected to (TCP records it):
+        # the most direct evidence there is of where the target lives.
+        address = extra.get("address")
+        if isinstance(address, str):
+            try:
+                return str(ipaddress.ip_address(address))
+            except ValueError:
+                pass
         answers = extra.get("answers")
         if isinstance(answers, list):
             for answer in answers:
@@ -698,7 +710,11 @@ def resolve_target_ip(target: str, extra: dict | None = None) -> str | None:
                         continue
     try:
         infos = socket.getaddrinfo(candidate, None)
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
+        # UnicodeError: an over-long or empty label fails IDNA encoding
+        # before any query is sent -- an invalid name is simply "no
+        # answer" for best-effort enrichment, never a crash of the
+        # check that carried it (it used to take `netscope check` down).
         return None
     for info in infos:
         addr = info[4][0]

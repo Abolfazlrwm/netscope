@@ -27,6 +27,7 @@ doing more work than the measurement requires.
 
 from __future__ import annotations
 
+import ipaddress
 import time
 
 from netscope.core.models import ProbeErrorType, ProbeType, RawMeasurement, utcnow
@@ -45,7 +46,9 @@ def fetch(url: str, timeout: float = 5.0) -> RawMeasurement:
     # missing scheme. Explicit schemes (including http://) pass through
     # untouched.
     if "://" not in url:
-        url = f"https://{url}"
+        # A bare IPv6 literal needs brackets to become a URL authority
+        # ("https://2001:db8::1" is not a URL; "https://[2001:db8::1]" is).
+        url = f"https://[{url}]" if _is_bare_ipv6(url) else f"https://{url}"
     if not _HTTPX_AVAILABLE:
         return RawMeasurement(
             probe_type=ProbeType.HTTP,
@@ -125,3 +128,10 @@ def fetch(url: str, timeout: float = 5.0) -> RawMeasurement:
             error=str(exc),
             error_type=ProbeErrorType.UNKNOWN,
         )
+
+
+def _is_bare_ipv6(text: str) -> bool:
+    try:
+        return ipaddress.ip_address(text).version == 6
+    except ValueError:
+        return False

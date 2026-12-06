@@ -29,6 +29,7 @@ import ssl
 import time
 
 from netscope.core.models import ProbeErrorType, ProbeType, RawMeasurement, utcnow
+from netscope.core.targets import format_host_port
 from netscope.probes import tcp_probe
 
 
@@ -43,10 +44,21 @@ def handshake(host: str, port: int, timeout: float = 2.0) -> RawMeasurement:
     left open, and no application data is sent after the handshake
     completes (this probe's responsibility ends at the handshake).
     """
-    target = f"{host}:{port}"
+    target = format_host_port(host, port)
 
     try:
         sock = tcp_probe._open_connected_socket(host, port, timeout)
+    except tcp_probe.NameResolutionError as exc:
+        # Checked before the generic OSError branch below: a name that
+        # does not resolve is DNS evidence, not an unknown socket error.
+        return RawMeasurement(
+            probe_type=ProbeType.TLS,
+            target=target,
+            timestamp=utcnow(),
+            success=False,
+            error=str(exc),
+            error_type=ProbeErrorType.DNS_FAILURE,
+        )
     except TimeoutError:
         return RawMeasurement(
             probe_type=ProbeType.TLS,
@@ -85,12 +97,12 @@ def handshake(host: str, port: int, timeout: float = 2.0) -> RawMeasurement:
         )
 
     tls_sock: ssl.SSLSocket | None = None
+    # Built before the clock starts: loading trust anchors costs tens of
+    # milliseconds on some platforms, and this probe times the handshake,
+    # not the local CA-store read.
+    context = _verifying_context()
     start = time.perf_counter()
     try:
-        context = ssl.create_default_context()
-        # Pin a modern protocol floor explicitly: don't rely on the OpenSSL
-        # build's default in case it still permits TLSv1/TLSv1.1.
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
         # server_hostname is required by ssl.create_default_context()'s
         # default check_hostname=True / verify_mode=CERT_REQUIRED for
         # certificate hostname verification to work at all.
@@ -158,3 +170,34 @@ def handshake(host: str, port: int, timeout: float = 2.0) -> RawMeasurement:
             tls_sock.close()
         else:
             sock.close()
+
+
+def _verifying_context() -> ssl.SSLContext:
+    """A certificate-verifying client context trusting the system store
+    PLUS the certifi bundle, with a TLS 1.2 floor.
+
+    Why both (v0.24): on Windows, Python's `load_default_certs()` sees
+    only the root certificates already present in the local store, but
+    Windows installs roots lazily, on first use, through its own TLS
+    stack -- which OpenSSL never triggers. So a perfectly healthy server
+    whose root the machine had not happened to fetch yet failed this
+    check with CERTIFICATE_VERIFY_FAILED, while the HTTP check (httpx
+    trusts certifi) succeeded against the same host. Adding certifi's
+    Mozilla bundle closes that gap; keeping the system store keeps
+    corporate and locally-installed CAs trusted. Verification itself is
+    never relaxed. certifi ships with httpx; if it is somehow absent, the
+    system store alone is used, exactly as before.
+    """
+    context = ssl.create_default_context()
+    # Pin a modern protocol floor explicitly: don't rely on the OpenSSL
+    # build's default in case it still permits TLSv1/TLSv1.1.
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        import certifi
+    except ImportError:
+        return context
+    try:
+        context.load_verify_locations(cafile=certifi.where())
+    except (OSError, ssl.SSLError):
+        pass  # an unreadable bundle leaves the system store in force
+    return context

@@ -1012,3 +1012,35 @@ async def test_services_screen_reports_a_check_that_cannot_run_and_keeps_going()
         await _wait_for(lambda: "could not check example.com" in logged(), pilot)
         assert "probe adapter exploded" in logged()
         assert app.is_running  # the shell survived the failed worker
+
+
+async def test_services_board_folds_one_hosts_five_checks_into_one_row():
+    """Each probe records its own target shape -- ICMP/DNS the host,
+    TCP/TLS `host:port`, HTTP a URL. One checked host must still be ONE
+    board row with all five cells, not three half-empty ones (v0.24)."""
+    now = utcnow()
+    rows = [
+        RawMeasurement(probe_type=ProbeType.ICMP, target="example.com", timestamp=now, success=True, latency_ms=10.0),
+        RawMeasurement(probe_type=ProbeType.DNS, target="example.com", timestamp=now, success=True, latency_ms=5.0),
+        RawMeasurement(probe_type=ProbeType.TCP, target="example.com:443", timestamp=now, success=True, latency_ms=11.0),
+        RawMeasurement(probe_type=ProbeType.TLS, target="example.com:443", timestamp=now, success=False, error="certificate verify failed"),
+        RawMeasurement(probe_type=ProbeType.HTTP, target="https://example.com", timestamp=now, success=True, latency_ms=40.0),
+        # a diagnose round's CDN URL is not one of example.com's checks: it keeps its own row
+        RawMeasurement(probe_type=ProbeType.HTTP, target="https://www.cloudflare.com/", timestamp=now, success=True, latency_ms=30.0),
+    ]
+    app = NetScopeTUI(
+        container=_fake_container(repository=_FakeRepo(rows)),
+        config=NetScopeConfig(),
+        interval=3600.0,
+        round_fn=_fake_round_fn([_healthy_round()]),
+    )
+    async with app.run_test(size=(130, 40)) as pilot:
+        await pilot.press("s")
+        await _wait_active(pilot, app, ServicesScreen)
+        table = app.screen.query_one("#services_table")
+        await _wait_for(lambda: table.row_count == 2, pilot)
+        rows_by_target = {str(table.get_row_at(i)[0]): table.get_row_at(i) for i in range(table.row_count)}
+        assert set(rows_by_target) == {"example.com", "https://www.cloudflare.com/"}
+        icmp, dns, tcp, tls, http = (str(cell) for cell in rows_by_target["example.com"][1:6])
+        assert "✓" in icmp and "✓" in dns and "✓" in tcp and "✓" in http
+        assert "✗" in tls  # the failed TLS check lands in its own column of the same row

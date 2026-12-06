@@ -56,6 +56,7 @@ from textual.widgets import DataTable, Footer, Header, Input, RichLog
 
 from netscope.app.use_cases import check_target, save_service
 from netscope.core.models import SERVICE_CHECK_TYPES, ProbeType, RawMeasurement, Service
+from netscope.core.targets import host_of
 
 if TYPE_CHECKING:
     from netscope.ui.tui.app import NetScopeTUI
@@ -261,14 +262,23 @@ class ServicesScreen(Screen):
         table = self.query_one("#services_table", DataTable)
         table.clear()
 
+        # One board row per host. Each probe records its own target shape
+        # -- ICMP/DNS the host, TCP/TLS `host:port`, HTTP a URL -- so the
+        # rows are folded onto a board key first (see _board_key), or a
+        # single checked host would split into three half-empty rows.
+        known_hosts = {host_of(svc.host) for svc in services}
+        known_hosts.update(m.target for m in rows if m.probe_type in (ProbeType.ICMP, ProbeType.DNS))
+        known_hosts.update(host_of(m.target) for m in rows if m.probe_type in (ProbeType.TCP, ProbeType.TLS))
+
         latest: dict[tuple[str, ProbeType], RawMeasurement] = {}
         last_seen: dict[str, RawMeasurement] = {}
         for m in rows:
-            if m.target not in last_seen or m.timestamp > last_seen[m.target].timestamp:
-                last_seen[m.target] = m
+            board_key = self._board_key(m, known_hosts)
+            if board_key not in last_seen or m.timestamp > last_seen[board_key].timestamp:
+                last_seen[board_key] = m
             if m.probe_type not in SERVICE_CHECK_TYPES:
                 continue  # bandwidth/traceroute rows are not service-check evidence
-            key = (m.target, m.probe_type)
+            key = (board_key, m.probe_type)
             current = latest.get(key)
             if current is None or m.timestamp > current.timestamp:
                 latest[key] = m
@@ -285,10 +295,11 @@ class ServicesScreen(Screen):
         # with the curated name as the label.
         covered_hosts: set[str] = set()
         for svc in services:
-            covered_hosts.add(svc.host)
-            seen = last_seen.get(svc.host)
+            service_key = host_of(svc.host)
+            covered_hosts.add(service_key)
+            seen = last_seen.get(service_key)
             seen_text = f"[dim]{seen.timestamp.strftime('%m-%d %H:%M')}[/]" if seen is not None else "[dim]never[/]"
-            cells = [self._status_cell(latest.get((svc.host, pt))) for pt in _CHECK_COLUMNS]
+            cells = [self._status_cell(latest.get((service_key, pt))) for pt in _CHECK_COLUMNS]
             table.add_row(f"[cyan]★ {escape(svc.name)}[/] [dim]{escape(svc.host)}[/]", *cells, seen_text)
 
         for target in sorted(last_seen):
@@ -300,6 +311,19 @@ class ServicesScreen(Screen):
 
         if services:
             log.write("[dim]★ = saved service — add/remove with netscope service add / netscope service remove[/]")
+
+    @staticmethod
+    def _board_key(measurement: RawMeasurement, known_hosts: set[str]) -> str:
+        """The board row a measurement belongs to. `host:port` (TCP/TLS)
+        always folds onto its host; a URL (HTTP) folds onto its host only
+        when that host is on the board anyway -- a diagnose round's CDN URL
+        stays its own, recognizable row; everything else is its target."""
+        if measurement.probe_type in (ProbeType.TCP, ProbeType.TLS):
+            return host_of(measurement.target)
+        if measurement.probe_type is ProbeType.HTTP:
+            host = host_of(measurement.target)
+            return host if host in known_hosts else measurement.target
+        return measurement.target
 
     @staticmethod
     def _status_cell(measurement: RawMeasurement | None) -> str:
