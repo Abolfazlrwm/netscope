@@ -53,7 +53,7 @@ from netscope.app.config import NetScopeConfig
 from netscope.app.container import Container, build_container
 from netscope.app.gateway import resolve_gateway
 from netscope.app.monitoring import IncidentTransition, MonitorSession
-from netscope.app.use_cases import run_measurement_round
+from netscope.app.use_cases import run_and_record_round
 from netscope.core.models import Diagnosis, ExperienceEvent, RawMeasurement
 from netscope.ui.tui.screens.dashboard import DashboardScreen
 from netscope.ui.tui.screens.diagnostics import DiagnosticsScreen
@@ -220,7 +220,10 @@ class NetScopeTUI(App):
     def _run_round_worker(self) -> None:
         container = self.container
         config = self.config
-        round_fn: RoundFn = self._round_fn or run_measurement_round
+        # The default round also logs what it measured (v0.24): before,
+        # dashboard rounds were learned into the baseline but never
+        # recorded, so `history`, `report` and `drift` could not see them.
+        round_fn: RoundFn = self._round_fn or run_and_record_round
         try:
             measurements, experience, diagnosis = round_fn(container, config, self._gateway)
         except Exception as exc:  # noqa: BLE001 -- a failed round is reported, never fatal

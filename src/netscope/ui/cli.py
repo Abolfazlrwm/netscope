@@ -96,6 +96,7 @@ from netscope.app.use_cases import (
     check_target,
     list_services,
     recent_rounds,
+    record_measurements,
     remove_service,
     run_drift_analysis,
     run_measurement_round,
@@ -418,10 +419,7 @@ def run_diagnose_command(
     """
     resolved_gateway = resolve_gateway(gateway, config) if gateway is not None else config.gateway
     measurements, experience, diagnosis = run_measurement_round(container, config, gateway=resolved_gateway)
-
-    if container.measurement_repository is not None:
-        for measurement in measurements:
-            container.measurement_repository.save(measurement)
+    record_measurements(container, measurements)
 
     if json_output:
         report = build_diagnose_report(measurements, experience, diagnosis, gateway=resolved_gateway)
@@ -472,10 +470,7 @@ def run_check_command(
     plus score and diagnosis -- the same pipeline a Service goes
     through, on any target the user names."""
     measurements, experience, diagnosis = check_target(target, container, checks)
-
-    if container.measurement_repository is not None:
-        for measurement in measurements:
-            container.measurement_repository.save(measurement)
+    record_measurements(container, measurements)
 
     if json_output:
         report = build_diagnose_report(measurements, experience, diagnosis, gateway=None)
@@ -621,10 +616,7 @@ def run_service_check_command(container: Container, name: str, *, json_output: b
         return 1
 
     measurements, experience, diagnosis = check_service(service, container)
-
-    if container.measurement_repository is not None:
-        for measurement in measurements:
-            container.measurement_repository.save(measurement)
+    record_measurements(container, measurements)
 
     if json_output:
         report = build_diagnose_report(measurements, experience, diagnosis, gateway=None)
@@ -1220,9 +1212,7 @@ def run_monitor_command(
                 sleep(interval)
                 continue
 
-            for measurement in measurements:
-                if container.measurement_repository is not None:
-                    container.measurement_repository.save(measurement)
+            record_measurements(container, measurements)
 
             failed = sum(1 for m in measurements if not m.success)
             c.print(

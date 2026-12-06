@@ -44,6 +44,7 @@ from netscope.core.models import (
     Severity,
 )
 from netscope.persistence.baseline_repository import BaselineRepository
+from netscope.persistence.measurement_repository import MeasurementRepository
 
 
 @dataclass
@@ -1211,3 +1212,38 @@ def test_two_processes_running_rounds_keep_each_others_learning(tmp_path):
     assert stored.latency["1.1.1.1"].count == 3  # the monitor's learning survived the ad-hoc round
     assert stored.latency["9.9.9.9"].count == 1
     assert stored.latency["example.com"].count == 4  # a target both measured counts every sample
+
+
+# ---------------------------------------------------------------------------
+# v0.24: one place records what a round measured -- the TUI included
+# ---------------------------------------------------------------------------
+
+
+def test_record_measurements_appends_to_the_log_and_counts():
+    from netscope.app.use_cases import record_measurements
+
+    repo = MeasurementRepository.open(":memory:")
+    container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=repo)
+    measurements = [RawMeasurement(probe_type=ProbeType.ICMP, target="1.1.1.1", success=True, latency_ms=9.0)]
+    assert record_measurements(container, measurements) == 1
+    assert len(repo.recent("1.1.1.1")) == 1
+
+
+def test_record_measurements_without_a_log_is_an_honest_no_op():
+    from netscope.app.use_cases import record_measurements
+
+    container = Container(probe_registry=ProbeRegistry(probes={}))
+    assert record_measurements(container, [RawMeasurement(probe_type=ProbeType.ICMP, target="x")]) == 0
+
+
+def test_run_and_record_round_logs_every_measurement_the_round_learned_from():
+    from netscope.app.use_cases import run_and_record_round
+
+    repo = MeasurementRepository.open(":memory:")
+    probes = {pt: _FakeProbe(pt) for pt in (ProbeType.ICMP, ProbeType.DNS, ProbeType.HTTP)}
+    container = Container(probe_registry=ProbeRegistry(probes=probes), measurement_repository=repo)
+    config = NetScopeConfig()
+    measurements, _experience, _diagnosis = run_and_record_round(container, config, gateway=None, baseline=UserBaseline())
+    logged = repo.latest(limit=50)
+    assert len(logged) == len(measurements) == 3
+    assert {m.target for m in logged} == {config.public_dns_target, config.dns_lookup_domain, config.public_cdn_url}

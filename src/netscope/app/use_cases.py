@@ -522,6 +522,41 @@ def run_measurement_round(
     return measurements, experience, diagnosis
 
 
+def record_measurements(container: Container, measurements: list[RawMeasurement]) -> int:
+    """Append `measurements` to the local measurement log when one is
+    wired; return how many were recorded (0 without a log -- measuring
+    without persisting is an honest, documented degradation).
+
+    The one place a caller logs what a round or a check measured (v0.24):
+    `diagnose`, `check`, `service check` and `monitor` each used to carry
+    their own copy of this loop, and the TUI dashboard had none -- its
+    rounds were learned into the persisted baseline but never logged, so
+    the baseline was shaped by evidence `history`, `report` and `drift`
+    could not see."""
+    repository = container.measurement_repository
+    if repository is None:
+        return 0
+    for measurement in measurements:
+        repository.save(measurement)
+    return len(measurements)
+
+
+def run_and_record_round(
+    container: Container,
+    config: NetScopeConfig,
+    gateway: str | None = None,
+    baseline: UserBaseline | None = None,
+) -> tuple[list[RawMeasurement], ExperienceEvent, Diagnosis | None]:
+    """`run_measurement_round`, then `record_measurements` -- one full
+    round as an interactive caller (the TUI dashboard) performs it, so
+    the log holds every round the baseline learned from. The round
+    itself stays persistence-free for measurements (its contract); this
+    wrapper is the caller-side half, packaged once."""
+    measurements, experience, diagnosis = run_measurement_round(container, config, gateway=gateway, baseline=baseline)
+    record_measurements(container, measurements)
+    return measurements, experience, diagnosis
+
+
 def observe_measurements(baseline: UserBaseline, measurements: list[RawMeasurement]) -> None:
     """Record successful readings into `baseline` (the app layer's
     baseline-observe responsibility, per architecture-overview.md SS10).

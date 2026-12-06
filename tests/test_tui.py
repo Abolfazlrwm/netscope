@@ -1044,3 +1044,22 @@ async def test_services_board_folds_one_hosts_five_checks_into_one_row():
         icmp, dns, tcp, tls, http = (str(cell) for cell in rows_by_target["example.com"][1:6])
         assert "✓" in icmp and "✓" in dns and "✓" in tcp and "✓" in http
         assert "✗" in tls  # the failed TLS check lands in its own column of the same row
+
+
+async def test_the_dashboards_default_round_records_what_it_measured(monkeypatch):
+    """v0.24: without an injected round_fn the shell runs
+    run_and_record_round -- dashboard rounds land in the log that
+    history/report/drift read, not only in the learned baseline."""
+    import netscope.ui.tui.app as app_module
+
+    calls: list[tuple] = []
+
+    def spy_round(container, config, gateway):
+        calls.append((container, config, gateway))
+        return _healthy_round()
+
+    monkeypatch.setattr(app_module, "run_and_record_round", spy_round)
+    app = NetScopeTUI(container=_fake_container(), config=NetScopeConfig(), interval=3600.0)
+    async with app.run_test(size=(130, 40)) as pilot:
+        assert await _wait_for_rounds(pilot, app, 1)
+    assert len(calls) >= 1
