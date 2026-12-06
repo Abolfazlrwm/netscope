@@ -42,10 +42,13 @@ def _describe(item: Evidence | Hypothesis) -> str:
         return _HYPOTHESIS_LABELS[item]
     if not item.tested:
         return f"{item.metric}: not tested"
+    # One decimal, like every other surface that prints these readings
+    # (v0.24: the explanation used to print raw floats --
+    # "observed 23.456789012 (expected ~19.12345678)").
     if item.observed_value is not None and item.expected_value is not None:
-        return f"{item.metric}: observed {item.observed_value} (expected ~{item.expected_value})"
+        return f"{item.metric}: observed {item.observed_value:.1f} (expected ~{item.expected_value:.1f})"
     if item.observed_value is not None:
-        return f"{item.metric}: observed {item.observed_value}"
+        return f"{item.metric}: observed {item.observed_value:.1f}"
     return f"{item.metric}: tested, no value recorded"
 
 
