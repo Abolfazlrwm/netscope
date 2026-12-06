@@ -461,3 +461,59 @@ def test_connections_allow_cross_thread_use_for_tui_workers():
     row = conn.execute("SELECT name, host FROM services").fetchone()
     assert row == ("thread test", "t.example.net")
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# v0.24: the recorded schema version only moves forward
+# ---------------------------------------------------------------------------
+
+
+def test_a_database_from_a_newer_release_is_refused_and_left_untouched(tmp_path):
+    """Before v0.24 opening a v99 file re-stamped it as v4 -- corrupting
+    its own record of which release wrote it -- and the doctor, which
+    reads the version AFTER the container opened the file, could never
+    see the mismatch it was written to catch."""
+    from netscope.persistence.schema import IncompatibleSchemaError, create_connection
+
+    path = tmp_path / "future.db"
+    raw = sqlite3.connect(path)
+    raw.execute("PRAGMA user_version = 99")
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(IncompatibleSchemaError) as caught:
+        create_connection(path)
+    assert caught.value.found == 99 and caught.value.supported == SCHEMA_VERSION
+    assert "upgrade netscope" in str(caught.value)
+
+    check = sqlite3.connect(path)
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 99
+    tables = check.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    assert tables == []  # not one table was created in a file we refused
+    check.close()
+
+
+def test_reopening_a_current_database_keeps_its_version(tmp_path):
+    path = tmp_path / "current.db"
+    create_connection(path).close()
+    conn = create_connection(path)
+    assert get_schema_version(conn) == SCHEMA_VERSION
+    conn.close()
+
+
+def test_a_file_that_is_not_a_database_raises_database_open_error(tmp_path):
+    from netscope.persistence.schema import DatabaseOpenError
+
+    path = tmp_path / "netscope.db"
+    path.write_bytes(b"this is not a sqlite database at all " * 64)
+    with pytest.raises(DatabaseOpenError, match="cannot initialize"):
+        create_connection(path)
+
+
+def test_an_unusable_location_raises_database_open_error(tmp_path):
+    from netscope.persistence.schema import DatabaseOpenError
+
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("a file where the data directory should be")
+    with pytest.raises(DatabaseOpenError, match="cannot open"):
+        create_connection(blocker / "netscope.db")

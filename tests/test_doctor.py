@@ -409,3 +409,26 @@ def test_overall_precedence_fail_over_warn_over_ok(tmp_path, statuses, word):
     finally:
         repo.close()
     assert report.overall == word
+
+
+# ---------------------------------------------------------------------------
+# v0.24: a database that cannot be opened is a failure row, not a crash
+# ---------------------------------------------------------------------------
+
+
+def test_a_database_that_cannot_be_opened_is_a_failure_row(tmp_path):
+    report = run_doctor(
+        _container(None),
+        NetScopeConfig(),
+        config_path=tmp_path / "config.toml",
+        home_dir=tmp_path,
+        gateway_lookup=lambda: "192.168.1.1",
+        raw_icmp_test=lambda: True,
+        platform_name="Linux",
+        now=datetime(2026, 11, 29, tzinfo=UTC),
+        database_error="the database was written by a newer netscope (schema v9)",
+    )
+    database = _check(report, "database")
+    assert database.status == "fail"
+    assert "schema v9" in database.detail
+    assert report.has_failures is True

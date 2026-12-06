@@ -183,13 +183,20 @@ def _config_check(config_path: Path) -> DoctorCheck:
     )
 
 
-def _database_check(container: Container) -> DoctorCheck:
+def _database_check(container: Container, database_error: str | None = None) -> DoctorCheck:
     """The measurement log's health: the schema version the FILE claims
     against the schema version the CODE owns, plus the cheap integrity
     sweep. A repository that is not wired (a test shell, or a future
     caller with persistence deliberately off) is disclosed, not
     punished -- rounds stay in memory and leave no log, which is a
-    limitation to know about, not a broken install."""
+    limitation to know about, not a broken install.
+
+    `database_error` (v0.24) is the reason the database could not even
+    be opened -- an unwritable directory, a corrupt file, a schema from a
+    newer release. That is the install failing at its job: a failure
+    row, reported instead of crashing before the doctor ever runs."""
+    if database_error is not None:
+        return DoctorCheck("database", _STATUS_FAIL, f"the measurement log cannot be opened: {database_error}")
     repo = container.measurement_repository
     if repo is None:
         return DoctorCheck("database", _STATUS_WARN, "no measurement repository wired -- rounds stay in memory and leave no log")
@@ -327,6 +334,7 @@ def run_doctor(
     raw_icmp_test: Callable[[], bool] | None = None,
     platform_name: str | None = None,
     now: datetime | None = None,
+    database_error: str | None = None,
 ) -> DoctorReport:
     """Inspect the install: config file, measurement database, gateway
     detection, ICMP capability, one DNS resolution, the optional
@@ -362,7 +370,7 @@ def run_doctor(
             f"netscope {ns_version} on Python {_platform.python_version()} ({_platform.system()} {_platform.release()})",
         ),
         _config_check(config_file),
-        _database_check(container),
+        _database_check(container, database_error),
         _gateway_check(config, gateway_lookup),
         _icmp_check(platform_name, raw_icmp_test),
         _dns_check(container, config),

@@ -1689,3 +1689,53 @@ def test_tui_hint_keeps_the_extra_name_in_brackets(capsys, monkeypatch):
     monkeypatch.setattr(builtins, "__import__", no_textual)
     assert run_tui_command() == 1
     assert "pip install netscope[tui]" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# v0.24: an unusable database is a clean error -- and the doctor still runs
+# ---------------------------------------------------------------------------
+
+
+def _patch_main_ambient(monkeypatch, *, storage_error: str):
+    """main() with no real config file, no real database, no real gateway
+    or socket probing: build_container refuses storage like a corrupt or
+    future-schema file would, and hands back an offline container when
+    asked to run without storage."""
+    import netscope.app.doctor as doctor_module
+    import netscope.ui.cli as cli_module
+    from netscope.app.container import StorageUnavailableError
+
+    def fake_build_container(*, config=None, with_storage=True, **kwargs):
+        if with_storage:
+            raise StorageUnavailableError(storage_error)
+        return Container(probe_registry=ProbeRegistry(probes={}))
+
+    monkeypatch.setattr(cli_module, "load_config", lambda: NetScopeConfig())
+    monkeypatch.setattr(cli_module, "build_container", fake_build_container)
+    monkeypatch.setattr(doctor_module, "resolve_gateway", lambda *a, **k: None)
+    monkeypatch.setattr(doctor_module, "_default_raw_icmp_test", lambda: True)
+
+
+def test_an_unusable_database_is_a_clean_error_for_ordinary_commands(monkeypatch, capsys):
+    from netscope.ui.cli import main
+
+    _patch_main_ambient(monkeypatch, storage_error="cannot initialize /x/netscope.db: file is not a database")
+    monkeypatch.setattr("sys.argv", ["netscope", "history"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 2
+    out = capsys.readouterr().out
+    assert "file is not a database" in out and "netscope doctor" in out
+
+
+def test_the_doctor_still_runs_and_reports_an_unusable_database(monkeypatch, capsys):
+    from netscope.ui.cli import main
+
+    _patch_main_ambient(monkeypatch, storage_error="the database was written by a newer netscope (schema v9)")
+    monkeypatch.setattr("sys.argv", ["netscope", "doctor", "--json"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 1  # the install cannot do its job
+    payload = json.loads(capsys.readouterr().out)
+    database = next(check for check in payload["checks"] if check["name"] == "database")
+    assert database["status"] == "fail" and "schema v9" in database["detail"]

@@ -79,6 +79,7 @@ from netscope.core.ports import AsnLookup, GeoLookup
 from netscope.persistence.baseline_repository import BaselineRepository
 from netscope.persistence.measurement_repository import MeasurementRepository
 from netscope.persistence.route_repository import RouteRepository
+from netscope.persistence.schema import DatabaseOpenError
 from netscope.persistence.service_repository import ServiceRepository
 
 # One logger per top-level package, per architecture-decisions.md's
@@ -184,11 +185,20 @@ class Container:
         return UserBaseline()
 
 
+class StorageUnavailableError(RuntimeError):
+    """The local measurement database could not be opened -- an
+    unwritable data directory, a file that is not a SQLite database, a
+    database from a newer NetScope. The UI's one failure type for "the
+    log is unusable" (it never imports persistence itself), raised by
+    build_container instead of a raw sqlite3 traceback (v0.24)."""
+
+
 def build_container(
     *,
     with_baseline_persistence: bool = True,
     with_route_enrichment: bool = True,
     with_geo_enrichment: bool = True,
+    with_storage: bool = True,
     config: NetScopeConfig | None = None,
 ) -> Container:
     """Construct the default, production Container, wiring the real
@@ -205,15 +215,32 @@ def build_container(
     `~/.netscope/GeoLite2-City.mmdb` location and leave the home
     unknown; the CLI passes the config it already loaded (nothing is
     read from disk twice), and the TUI's lazy build passes the shell's
-    own config the same way (v0.16)."""
+    own config the same way (v0.16).
+
+    Raises StorageUnavailableError when the database cannot be opened
+    (v0.24). `with_storage=False` wires no repositories at all -- what
+    `netscope doctor` falls back to so it can still examine (and report)
+    an install whose database is the broken part."""
     geo_config = config if config is not None else NetScopeConfig()
+    measurement_repository: MeasurementRepository | None = None
+    baseline_repository: BaselineRepository | None = None
+    service_repository: ServiceRepository | None = None
+    route_repository: RouteRepository | None = None
+    if with_storage:
+        try:
+            measurement_repository = MeasurementRepository.open()
+            baseline_repository = BaselineRepository.open() if with_baseline_persistence else None
+            service_repository = ServiceRepository.open()
+            route_repository = RouteRepository.open()
+        except DatabaseOpenError as exc:
+            raise StorageUnavailableError(str(exc)) from exc
     return Container(
         probe_registry=ProbeRegistry(),
         discovery_provider=PsutilNetworkDiscovery(),
-        measurement_repository=MeasurementRepository.open(),
-        baseline_repository=BaselineRepository.open() if with_baseline_persistence else None,
-        service_repository=ServiceRepository.open(),
-        route_repository=RouteRepository.open(),
+        measurement_repository=measurement_repository,
+        baseline_repository=baseline_repository,
+        service_repository=service_repository,
+        route_repository=route_repository,
         asn_lookup=_open_asn_lookup(geo_config) if with_route_enrichment else None,
         hostname_resolver=HostnameResolver() if with_route_enrichment else None,
         geo_lookup=_open_geo_lookup(geo_config) if with_geo_enrichment else None,

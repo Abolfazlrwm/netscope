@@ -72,7 +72,7 @@ from rich.table import Table
 from rich.text import Text
 
 from netscope.app.config import NetScopeConfig, load_config
-from netscope.app.container import Container, build_container, configure_logging
+from netscope.app.container import Container, StorageUnavailableError, build_container, configure_logging
 from netscope.app.doctor import run_doctor
 from netscope.app.gateway import AUTO_SENTINEL, resolve_gateway
 from netscope.app.monitoring import DriftAlarmKind, DriftAlarmSession, MonitorSession, TransitionType
@@ -924,6 +924,7 @@ def run_doctor_command(
     raw_icmp_test=None,
     platform_name=None,
     now=None,
+    database_error: str | None = None,
 ) -> int:
     """Runs the `doctor` command: the app layer's run_doctor use case
     (the inspection lives there, never here), then presentation.
@@ -949,6 +950,7 @@ def run_doctor_command(
         raw_icmp_test=raw_icmp_test,
         platform_name=platform_name,
         now=now,
+        database_error=database_error,
     )
 
     if json_output:
@@ -1311,7 +1313,19 @@ def main() -> None:
     if command == "tui":
         raise SystemExit(run_tui_command())
 
-    container = build_container(config=config)
+    try:
+        container = build_container(config=config)
+    except StorageUnavailableError as exc:
+        if command == "doctor":
+            # The doctor exists to diagnose a broken install -- including
+            # a broken database -- so it runs without storage and reports
+            # the failure as a row, instead of dying before it can speak.
+            raise SystemExit(
+                run_doctor_command(build_container(config=config, with_storage=False), config, json_output=args.json, database_error=str(exc))
+            ) from None
+        console().print(f"[red]netscope: the local measurement database cannot be opened:[/red] {escape(str(exc))}")
+        console().print("[dim]run [bold]netscope doctor[/bold] for a full diagnosis of the install[/dim]")
+        raise SystemExit(2) from None
 
     if command == "diagnose":
         exit_code = run_diagnose_command(
