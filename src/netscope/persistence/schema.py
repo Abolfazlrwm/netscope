@@ -165,7 +165,7 @@ SCHEMA_VERSION = 5
 # nothing else. "The newest N rounds" (`netscope history`, the TUI
 # history and services screens) orders the whole log by time; without
 # an index that was a full scan plus a temporary sort -- 2.75 s per
-# call on a million-row log (~8 months of a 30-second monitor), measured
+# call on a million-row log (~3 months of a 30-second monitor), measured
 # -- and with it, a short backward index walk. Purely additive: building
 # the index on the first v0.24 start takes a moment on a large log, and
 # dropping it (`DROP INDEX idx_measurements_time`) would be the complete

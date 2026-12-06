@@ -295,5 +295,39 @@ class MeasurementRepository:
             row = self._conn.execute("PRAGMA quick_check").fetchone()
             return row[0] if row is not None else "no result"
 
+    # -- retention (v0.24) ---------------------------------------------
+
+    def count_older_than(self, cutoff: datetime) -> int:
+        """How many measurements were taken strictly before `cutoff`."""
+        with self._lock:
+            (count,) = self._conn.execute("SELECT COUNT(*) FROM measurements WHERE timestamp < ?", (cutoff.isoformat(),)).fetchone()
+            return int(count)
+
+    def delete_older_than(self, cutoff: datetime) -> int:
+        """Delete every measurement taken strictly before `cutoff`, in one
+        transaction; return how many rows went. Nothing else is touched --
+        the learned baselines live in their own tables and stay intact."""
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM measurements WHERE timestamp < ?", (cutoff.isoformat(),))
+            return cur.rowcount
+
+    def storage_bytes(self) -> int:
+        """The database's size as SQLite accounts for it (pages x page
+        size) -- what VACUUM can shrink."""
+        with self._lock:
+            (pages,) = self._conn.execute("PRAGMA page_count").fetchone()
+            (page_size,) = self._conn.execute("PRAGMA page_size").fetchone()
+            return int(pages) * int(page_size)
+
+    def vacuum(self) -> None:
+        """Rebuild the file to hand freed pages back to the filesystem, then
+        truncate the write-ahead log. Deleting rows only marks pages free;
+        this is what makes a prune shrink the file on disk. Takes a while
+        and temporarily needs free space about the size of the database."""
+        with self._lock:
+            self._conn.commit()  # VACUUM cannot run inside a transaction
+            self._conn.execute("VACUUM")
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
     def close(self) -> None:
         self._conn.close()

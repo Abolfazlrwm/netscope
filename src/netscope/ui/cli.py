@@ -95,6 +95,7 @@ from netscope.app.use_cases import (
     check_service,
     check_target,
     list_services,
+    prune_history,
     recent_rounds,
     record_measurements,
     remove_service,
@@ -342,6 +343,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="write Prometheus text exposition metrics (textfile-collector format) to FILE (UTF-8); ignored under --json",
     )
     report.add_argument("--json", action="store_true", help="output machine-readable JSON instead of markdown")
+
+    prune = subparsers.add_parser(
+        "prune",
+        help="delete stored measurements and route snapshots older than N days (learned baselines and saved services are kept)",
+        parents=[global_options],
+    )
+    prune.add_argument(
+        "--older-than",
+        type=_positive_int,
+        required=True,
+        metavar="DAYS",
+        help="delete history older than this many days (required: nothing is ever pruned by default)",
+    )
+    prune.add_argument("--dry-run", action="store_true", help="only count what would be deleted; change nothing")
+    prune.add_argument("--vacuum", action="store_true", help="afterwards, rebuild the database file so the freed space returns to the disk")
+    prune.add_argument("--json", action="store_true", help="output machine-readable JSON instead of styled text")
 
     service = subparsers.add_parser(
         "service",
@@ -1133,6 +1150,60 @@ def _write_output(path: str, content: str, *, newline: str | None = None) -> boo
 
 
 # ---------------------------------------------------------------------------
+# prune (v0.24)
+# ---------------------------------------------------------------------------
+
+
+def run_prune_command(
+    container: Container,
+    *,
+    older_than_days: int,
+    dry_run: bool = False,
+    vacuum: bool = False,
+    json_output: bool = False,
+    now: datetime | None = None,
+) -> int:
+    """Runs `netscope prune`: the explicit data-retention pass. Exit 0 on
+    success (including a dry run or nothing to delete), 1 when no log is
+    wired."""
+    try:
+        result = prune_history(container, older_than_days=older_than_days, dry_run=dry_run, vacuum=vacuum, now=now)
+    except RuntimeError as exc:
+        console().print(f"[red]{escape(str(exc))}[/red]")
+        return 1
+
+    if json_output:
+        payload = {
+            "tool": "netscope",
+            "report": "prune",
+            "dry_run": result.dry_run,
+            "older_than_days": result.older_than_days,
+            "cutoff": result.cutoff.isoformat(),
+            "measurements": result.measurements,
+            "route_snapshots": result.route_snapshots,
+            "bytes_before": result.bytes_before,
+            "bytes_after": result.bytes_after,
+        }
+        console().print_json(json.dumps(payload))
+        return 0
+
+    c = console()
+    verb = "Would delete" if result.dry_run else "Deleted"
+    c.print(
+        f"{verb} {result.measurements:,} measurement(s) and {result.route_snapshots:,} route snapshot(s) "
+        f"older than {result.cutoff:%Y-%m-%d %H:%M} UTC ({result.older_than_days} day(s))."
+    )
+    c.print("[dim]learned baselines and saved services are never touched -- your normal survives a prune[/dim]")
+    if result.dry_run:
+        c.print("[dim]dry run: nothing was changed -- run again without --dry-run to delete[/dim]")
+    elif result.bytes_before is not None and result.bytes_after is not None:
+        c.print(f"Database compacted: {result.bytes_before / 1e6:,.1f} MB -> {result.bytes_after / 1e6:,.1f} MB")
+    elif result.measurements or result.route_snapshots:
+        c.print("[dim]the file keeps its size until compacted -- add --vacuum to return the space to the disk[/dim]")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # monitor
 # ---------------------------------------------------------------------------
 
@@ -1397,6 +1468,14 @@ def _dispatch(command: str, args: argparse.Namespace, parser: argparse.ArgumentP
             gateway=args.gateway,
             drift_every=args.drift_every,
             fail_on_drift=args.fail_on_drift,
+        )
+    elif command == "prune":
+        exit_code = run_prune_command(
+            container,
+            older_than_days=args.older_than,
+            dry_run=args.dry_run,
+            vacuum=args.vacuum,
+            json_output=args.json,
         )
     elif command == "speed":
         exit_code = run_speed_command(

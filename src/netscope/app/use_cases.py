@@ -1069,6 +1069,82 @@ def run_drift_analysis(
 
 
 # ---------------------------------------------------------------------------
+# Data retention (v0.24) -- `netscope prune`: the explicit, opt-in way to
+# keep the measurement log bounded. Raw history only; learned baselines and
+# saved services are never touched.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PruneResult:
+    """What a retention pass found (and, unless it was a dry run, removed)."""
+
+    cutoff: datetime
+    older_than_days: int
+    measurements: int
+    route_snapshots: int
+    dry_run: bool
+    bytes_before: int | None = None
+    bytes_after: int | None = None
+
+
+def prune_history(
+    container: Container,
+    *,
+    older_than_days: int,
+    dry_run: bool = False,
+    vacuum: bool = False,
+    now: datetime | None = None,
+) -> PruneResult:
+    """Drop measurements and route snapshots older than `older_than_days`
+    (v0.24 data retention).
+
+    The log only ever grew: a 30-second `monitor` writes ~11,500 rows a
+    day -- about 200 MB every three months. This is the explicit, opt-in way
+    to keep it bounded -- nothing ever prunes on its own. It removes raw
+    history only: the learned baselines (their own tables, the summary
+    of everything ever observed) and the saved service list are never
+    touched, so "your normal" survives a prune intact. `dry_run` counts
+    without deleting; `vacuum` then rebuilds the file so the freed space
+    is returned to the disk.
+
+    Raises ValueError for a window under one day, and RuntimeError when
+    no measurement log is wired (there is nothing to prune).
+    """
+    if older_than_days < 1:
+        raise ValueError(f"older_than_days must be at least 1, got {older_than_days!r}")
+    measurements_repo = container.measurement_repository
+    if measurements_repo is None:
+        raise RuntimeError("no measurement log is wired -- there is nothing to prune")
+    cutoff = (now if now is not None else utcnow()) - timedelta(days=older_than_days)
+    routes_repo = container.route_repository
+    if dry_run:
+        return PruneResult(
+            cutoff=cutoff,
+            older_than_days=older_than_days,
+            measurements=measurements_repo.count_older_than(cutoff),
+            route_snapshots=routes_repo.count_older_than(cutoff) if routes_repo is not None else 0,
+            dry_run=True,
+        )
+    measurements = measurements_repo.delete_older_than(cutoff)
+    route_snapshots = routes_repo.delete_older_than(cutoff) if routes_repo is not None else 0
+    bytes_before = bytes_after = None
+    if vacuum:
+        bytes_before = measurements_repo.storage_bytes()
+        measurements_repo.vacuum()
+        bytes_after = measurements_repo.storage_bytes()
+    return PruneResult(
+        cutoff=cutoff,
+        older_than_days=older_than_days,
+        measurements=measurements,
+        route_snapshots=route_snapshots,
+        dry_run=False,
+        bytes_before=bytes_before,
+        bytes_after=bytes_after,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Evidence report (v0.5) -- `netscope report`: the persisted measurement
 # log rebuilt into one honest, self-contained evidence document. The
 # report only ever claims what the log proves: absent metrics render as
