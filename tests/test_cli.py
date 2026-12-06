@@ -55,6 +55,14 @@ from netscope.ui.cli import (
 )
 
 
+def _flat(text: str) -> str:
+    """Console output with Rich's line wrapping undone: long messages wrap
+    at the terminal width (80 columns on CI runners, wherever a long temp
+    path happens to push the break), so content assertions compare
+    whitespace-normalized text."""
+    return " ".join(text.split())
+
+
 def _contains_word(text: str, needle: str) -> bool:
     """Word-boundary containment for host assertions.
 
@@ -1688,7 +1696,7 @@ def test_tui_hint_keeps_the_extra_name_in_brackets(capsys, monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", no_textual)
     assert run_tui_command() == 1
-    assert "pip install netscope[tui]" in capsys.readouterr().out
+    assert "pip install netscope[tui]" in _flat(capsys.readouterr().out)
 
 
 # ---------------------------------------------------------------------------
@@ -1724,7 +1732,7 @@ def test_an_unusable_database_is_a_clean_error_for_ordinary_commands(monkeypatch
     with pytest.raises(SystemExit) as exit_info:
         main()
     assert exit_info.value.code == 2
-    out = capsys.readouterr().out
+    out = _flat(capsys.readouterr().out)
     assert "file is not a database" in out and "netscope doctor" in out
 
 
@@ -1787,7 +1795,7 @@ def test_an_invalid_config_is_a_clean_error_for_ordinary_commands(monkeypatch, c
     with pytest.raises(SystemExit) as exit_info:
         main()
     assert exit_info.value.code == 2
-    assert "bandwidth_seconds must be a positive number" in capsys.readouterr().out
+    assert "bandwidth_seconds must be a positive number" in _flat(capsys.readouterr().out)
 
 
 def test_report_to_a_missing_directory_is_a_clean_error(tmp_path, capsys):
@@ -1797,7 +1805,7 @@ def test_report_to_a_missing_directory_is_a_clean_error(tmp_path, capsys):
     container, _probes = _fake_container(measurement_repository=repo)
     code = run_report_command(container, out=str(tmp_path / "missing" / "week.md"))
     assert code == 1
-    assert "cannot write" in capsys.readouterr().out
+    assert "cannot write" in _flat(capsys.readouterr().out)
 
 
 def test_ctrl_c_mid_command_exits_130_without_a_traceback(monkeypatch, capsys):
