@@ -33,6 +33,7 @@ from netscope.app.reports import HYPOTHESIS_SUMMARY_LABELS, asn_summary, geo_sum
 from netscope.core.baseline import VERDICT_AS_USUAL, VERDICT_FASTER, VERDICT_SLOWER
 from netscope.core.models import Diagnosis, ExperienceEvent, ExperienceLevel, Hypothesis, RawMeasurement, RouteHop
 from netscope.core.routing import RouteChange, RouteChurnResult
+from netscope.core.tls import CERT_EXPIRED, CERT_OK, certificate_note, certificate_status
 
 _console: Console | None = None
 
@@ -236,6 +237,9 @@ def _success_detail(m: RawMeasurement) -> str:
     if "throughput_mbps" in m.extra:
         peak = f" · peak {m.extra['peak_mbps']:.1f}" if "peak_mbps" in m.extra else ""
         parts.append(f"{m.extra['throughput_mbps']:.1f} Mbps median{peak}")
+    days_left = m.extra.get("cert_days_left")
+    if isinstance(days_left, int) and not isinstance(days_left, bool):
+        parts.append(certificate_note(days_left))
     loss_note = format_loss_note(m)
     if loss_note:
         parts.append(loss_note)
@@ -444,3 +448,24 @@ def route_stability_summary(churn: RouteChurnResult, prior_runs: int, *, compact
     if compact:
         return f"changed vs {change.previous_timestamp.strftime('%m-%d %H:%M')} — {diff}"
     return f"changed vs {format_time(change.previous_timestamp)} — {diff}"
+
+
+def certificate_warnings(measurements: list[RawMeasurement]) -> list[Text]:
+    """One warning line per TLS check whose certificate is expiring or
+    expired (v0.24) -- printed under the check results, because a
+    certificate two days from expiry is the outage you can still prevent."""
+    lines: list[Text] = []
+    for m in measurements:
+        days_left = m.extra.get("cert_days_left")
+        if not isinstance(days_left, int) or isinstance(days_left, bool):
+            continue
+        status = certificate_status(days_left)
+        if status == CERT_OK:
+            continue
+        line = Text("⚠ " if status != CERT_EXPIRED else "✗ ", style="bold red" if status == CERT_EXPIRED else "bold yellow")
+        line.append(f"{m.target}: {certificate_note(days_left)}", style="red" if status == CERT_EXPIRED else "yellow")
+        issuer = m.extra.get("cert_issuer")
+        if isinstance(issuer, str):
+            line.append(f" (issued by {issuer})", style="dim")
+        lines.append(line)
+    return lines

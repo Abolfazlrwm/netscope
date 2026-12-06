@@ -57,6 +57,7 @@ from textual.widgets import DataTable, Footer, Header, Input, RichLog
 from netscope.app.use_cases import check_target, save_service
 from netscope.core.models import SERVICE_CHECK_TYPES, ProbeType, RawMeasurement, Service
 from netscope.core.targets import host_of
+from netscope.core.tls import certificate_note
 
 if TYPE_CHECKING:
     from netscope.ui.tui.app import NetScopeTUI
@@ -234,7 +235,9 @@ class ServicesScreen(Screen):
         for m in message.measurements:
             if m.success:
                 latency = f"{m.latency_ms:.1f} ms" if m.latency_ms is not None else ""
-                log.write(f"  [green]✓[/] {m.probe_type.value} {escape(m.target)} [dim]{latency}[/]")
+                days_left = m.extra.get("cert_days_left")
+                cert = f" · {certificate_note(days_left)}" if isinstance(days_left, int) and not isinstance(days_left, bool) else ""
+                log.write(f"  [green]✓[/] {m.probe_type.value} {escape(m.target)} [dim]{latency}{escape(cert)}[/]")
             else:
                 error = " ".join((m.error or "").split())[:60]
                 log.write(f"  [red]✗[/] {m.probe_type.value} {escape(m.target)} [dim]{escape(error)}[/]")

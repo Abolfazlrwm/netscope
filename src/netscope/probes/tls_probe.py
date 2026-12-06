@@ -25,8 +25,10 @@ diagnosing a connection, rather than conflating the two into one number.
 
 from __future__ import annotations
 
+import math
 import ssl
 import time
+from datetime import UTC, datetime
 
 from netscope.core.models import ProbeErrorType, ProbeType, RawMeasurement, utcnow
 from netscope.core.targets import format_host_port
@@ -109,16 +111,18 @@ def handshake(host: str, port: int, timeout: float = 2.0) -> RawMeasurement:
         tls_sock = context.wrap_socket(sock, server_hostname=host)
         elapsed_ms = (time.perf_counter() - start) * 1000
         cipher = tls_sock.cipher()
+        extra: dict = {
+            "tls_version": tls_sock.version(),
+            "cipher": cipher[0] if cipher else None,
+        }
+        extra.update(_certificate_facts(tls_sock))
         return RawMeasurement(
             probe_type=ProbeType.TLS,
             target=target,
             timestamp=utcnow(),
             success=True,
             latency_ms=elapsed_ms,
-            extra={
-                "tls_version": tls_sock.version(),
-                "cipher": cipher[0] if cipher else None,
-            },
+            extra=extra,
         )
     except TimeoutError:
         elapsed_ms = (time.perf_counter() - start) * 1000
@@ -201,3 +205,49 @@ def _verifying_context() -> ssl.SSLContext:
     except (OSError, ssl.SSLError):
         pass  # an unreadable bundle leaves the system store in force
     return context
+
+
+def _certificate_facts(tls_sock: ssl.SSLSocket) -> dict:
+    """Expiry evidence from the certificate the handshake just verified
+    (v0.24): `cert_not_after` (ISO 8601, UTC), `cert_days_left` (whole
+    days, negative once expired) and `cert_issuer` (the issuing CA's
+    organization or common name). Computed after the clock stopped, from
+    data the handshake already received -- no extra network traffic.
+    Returns {} when the certificate or its fields are unavailable (absent
+    is absent: nothing is guessed)."""
+    try:
+        cert = tls_sock.getpeercert()
+    except (AttributeError, ValueError, ssl.SSLError):
+        return {}
+    if not isinstance(cert, dict):
+        return {}
+    not_after = cert.get("notAfter")
+    if not isinstance(not_after, str):
+        return {}
+    try:
+        expires_at = ssl.cert_time_to_seconds(not_after)
+    except ValueError:
+        return {}
+    facts: dict = {
+        "cert_not_after": datetime.fromtimestamp(expires_at, tz=UTC).isoformat(),
+        "cert_days_left": math.floor((expires_at - time.time()) / 86400),
+    }
+    issuer = _issuer_name(cert.get("issuer"))
+    if issuer is not None:
+        facts["cert_issuer"] = issuer
+    return facts
+
+
+def _issuer_name(issuer: object) -> str | None:
+    """The issuer's organizationName, else its commonName, from the
+    nested RDN tuples `getpeercert()` returns."""
+    if not isinstance(issuer, tuple):
+        return None
+    fields: dict[str, str] = {}
+    for rdn in issuer:
+        if not isinstance(rdn, tuple):
+            continue
+        for pair in rdn:
+            if isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[1], str):
+                fields.setdefault(pair[0], pair[1])
+    return fields.get("organizationName") or fields.get("commonName")

@@ -110,6 +110,7 @@ from netscope.explanation.explainer import explain
 from netscope.ui.completions import completion_script, completion_shells
 from netscope.ui.output import write_text_atomic
 from netscope.ui.render import (
+    certificate_warnings,
     console,
     diagnosis_panel,
     format_time,
@@ -509,6 +510,8 @@ def _print_check_result(measurements: list[RawMeasurement], experience: Experien
     c.print()
     c.print(f"Experience score: {experience.score:.0f}/100 ({experience.level.value})")
     c.print(measurements_table(measurements, title=title))
+    for warning in certificate_warnings(measurements):
+        c.print(warning)
     c.print()
     c.print(diagnosis_panel(diagnosis))
     c.print()
