@@ -92,6 +92,11 @@ DEFAULT_ASN_DB_PATH = Path.home() / ".netscope" / "ipasn.dat"
 DEFAULT_ASN_MMDB_PATH = Path.home() / ".netscope" / "GeoLite2-ASN.mmdb"
 DEFAULT_GEO_DB_PATH = Path.home() / ".netscope" / "GeoLite2-City.mmdb"
 
+# Probes per round that run side by side in the real wiring: a diagnose
+# round has four independent probes and a service check five, so five
+# workers let every one of them start at once.
+PRODUCTION_ROUND_CONCURRENCY = 5
+
 
 def _open_asn_lookup(config: NetScopeConfig) -> AsnLookup | None:
     """Wire the ASN ownership lookup from the best offline source
@@ -176,6 +181,11 @@ class Container:
     hostname_resolver: HostnameResolver | None = None
     geo_lookup: GeoLookup | None = None
     ip_resolver: TargetIpResolver | None = None
+    # How many independent probes one round (or one service check) may
+    # run at once (v0.24). 1 = strictly sequential, the default for a
+    # hand-built Container -- which keeps tests deterministic; the
+    # production wiring below raises it (see use_cases.run_independent).
+    round_concurrency: int = 1
 
     def load_baseline(self) -> UserBaseline:
         """Load the persisted personal baseline, or a fresh empty one
@@ -245,6 +255,7 @@ def build_container(
         hostname_resolver=HostnameResolver() if with_route_enrichment else None,
         geo_lookup=_open_geo_lookup(geo_config) if with_geo_enrichment else None,
         ip_resolver=TargetIpResolver() if (with_geo_enrichment or with_route_enrichment) else None,
+        round_concurrency=PRODUCTION_ROUND_CONCURRENCY,
     )
 
 

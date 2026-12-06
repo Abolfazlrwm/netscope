@@ -87,6 +87,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from netscope.app.concurrency import Task, run_independent
 from netscope.app.config import NetScopeConfig
 from netscope.app.container import Container
 from netscope.core.asn import asn_extra
@@ -251,10 +252,15 @@ def run_service_checks(service: Service, container: Container) -> list[RawMeasur
     (`example.com:8443` pings `example.com`); TCP, TLS and HTTP get the
     target as written, so a named port reaches the probes that use one.
     """
-    return [
-        run_with_loss_confirmation(container.probe_registry.get(probe_type), _target_for(probe_type, service.host))
-        for probe_type in service.enabled_checks
+    tasks: list[Task[RawMeasurement]] = [
+        _loss_confirmed_task(container.probe_registry.get(probe_type), _target_for(probe_type, service.host)) for probe_type in service.enabled_checks
     ]
+    return run_independent(container.round_concurrency, tasks)
+
+
+def _loss_confirmed_task(probe: Probe, target: str) -> Task[RawMeasurement]:
+    """One check as a deferred task, its probe and target bound now."""
+    return lambda: run_with_loss_confirmation(probe, target)
 
 
 def _target_for(probe_type: ProbeType, host: str) -> str:
@@ -487,10 +493,23 @@ def run_measurement_round(
     gateway = gateway if gateway is not None else config.gateway
     registry = container.probe_registry
 
-    local_gateway = run_with_loss_confirmation(registry.get(ProbeType.ICMP), gateway) if gateway else None
-    public_dns = run_with_loss_confirmation(registry.get(ProbeType.ICMP), config.public_dns_target)
-    dns_lookup = registry.get(ProbeType.DNS).run(config.dns_lookup_domain)
-    public_cdn = registry.get(ProbeType.HTTP).run(config.public_cdn_url)
+    icmp = registry.get(ProbeType.ICMP)
+    dns = registry.get(ProbeType.DNS)
+    http = registry.get(ProbeType.HTTP)
+
+    def probe_gateway() -> RawMeasurement | None:
+        return run_with_loss_confirmation(icmp, gateway) if gateway else None
+
+    # The four probes are independent: with the production wiring they run
+    # side by side, so the round lasts as long as its slowest probe
+    # (app/concurrency.py); results come back in this order either way.
+    tasks: list[Task[RawMeasurement | None]] = [
+        probe_gateway,
+        lambda: run_with_loss_confirmation(icmp, config.public_dns_target),
+        lambda: dns.run(config.dns_lookup_domain),
+        lambda: http.run(config.public_cdn_url),
+    ]
+    local_gateway, public_dns, dns_lookup, public_cdn = run_independent(container.round_concurrency, tasks)
 
     measurements = [m for m in (local_gateway, public_dns, dns_lookup, public_cdn) if m is not None]
 
