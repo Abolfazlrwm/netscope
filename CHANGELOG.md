@@ -6,6 +6,49 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.24.1] — 2026-12-07
+
+A resource-hygiene patch, found while verifying 0.24.0: NetScope never
+closed the database connections it opened, and the test suite opened the
+developer's real database. No behavior changes beyond that; no schema
+change.
+
+### Fixed
+
+- **Database connections are closed deterministically.** `build_container()`
+  opens one SQLite connection per repository -- four per command -- and
+  nothing ever closed them: every command, the TUI and any code embedding
+  NetScope left them to the garbage collector (Python 3.13 reports exactly
+  that as a `ResourceWarning`; the suite printed 125 of them). `Container`
+  now has `close()` and is a context manager. The CLI closes it after every
+  command (clean exit, error and Ctrl+C alike), including the doctor's
+  storage-free fallback. `netscope tui` closes the container the shell
+  built once the app has exited; Textual's `run()` returns only after its
+  thread workers finish, so no round can still be using a connection, and
+  a contract test pins that behavior. When wiring fails part-way, the
+  connections already opened are closed before the error propagates.
+  Repository `close()` now takes the repository's lock, so it waits for an
+  access still running on another thread instead of closing the connection
+  under it.
+- **The TUI builds its container exactly once.** The first round's worker
+  and the dashboard's discovery worker both reach for the lazily built
+  container at startup; without a lock each could build, and open the
+  database for, a container of its own.
+- **The test suite no longer touches your real data directory.** Tests that
+  exercised the real `build_container()` opened `~/.netscope/netscope.db`:
+  they created it, and stamped the schema version under test on it, which
+  an installed release then refuses to open as "written by a newer
+  NetScope". `tests/conftest.py` now points `NETSCOPE_HOME` at a throwaway
+  directory for the whole session (a test guards the isolation), and every
+  connection a test opens is closed when the test ends. The suite runs
+  with zero warnings and grew from 1,272 to 1,292 tests.
+
+### Changed
+
+- `CONTRIBUTING.md` states the suite's real run time (about 40 seconds,
+  not 2) and the platforms CI actually covers (Linux and Windows; macOS is
+  not in the matrix), and documents the test isolation above.
+
 ## [0.24.0] — 2026-12-07
 
 The audit. Twenty-three releases built a careful product on a test suite
