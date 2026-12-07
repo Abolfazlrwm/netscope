@@ -31,6 +31,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError
+from pathlib import Path
 
 import pytest
 
@@ -54,6 +55,7 @@ from netscope.ui.cli import (
     run_service_remove_command,
     run_speed_command,
 )
+from tests.resources import close_after_test
 
 
 def _flat(text: str) -> str:
@@ -354,7 +356,7 @@ def test_diagnose_command_does_not_require_a_repository(capsys):
 
 
 def _imports_of(module) -> set[str]:
-    tree = ast.parse(open(module.__file__, encoding="utf-8").read())
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     full_paths = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -925,8 +927,8 @@ def _service_container(tmp_path):
     from netscope.persistence.measurement_repository import MeasurementRepository
     from netscope.persistence.service_repository import ServiceRepository
 
-    container, probes = _fake_container(measurement_repository=MeasurementRepository.open(":memory:"))
-    container.service_repository = ServiceRepository.open(tmp_path / "services.db")
+    container, probes = _fake_container(measurement_repository=close_after_test(MeasurementRepository.open(":memory:")))
+    container.service_repository = close_after_test(ServiceRepository.open(tmp_path / "services.db"))
     return container, probes
 
 
@@ -1802,7 +1804,7 @@ def test_an_invalid_config_is_a_clean_error_for_ordinary_commands(monkeypatch, c
 def test_report_to_a_missing_directory_is_a_clean_error(tmp_path, capsys):
     from netscope.ui.cli import run_report_command
 
-    repo = MeasurementRepository.open(":memory:")
+    repo = close_after_test(MeasurementRepository.open(":memory:"))
     container, _probes = _fake_container(measurement_repository=repo)
     code = run_report_command(container, out=str(tmp_path / "missing" / "week.md"))
     assert code == 1

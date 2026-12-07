@@ -17,11 +17,12 @@ import pytest
 
 from netscope.core.models import ProbeType, Service
 from netscope.persistence.service_repository import ServiceRepository
+from tests.resources import close_after_test
 
 
 @pytest.fixture()
 def repo(tmp_path: Path) -> ServiceRepository:
-    return ServiceRepository.open(tmp_path / "services.db")
+    return close_after_test(ServiceRepository.open(tmp_path / "services.db"))
 
 
 def _vpn_service(**overrides: object) -> Service:
@@ -37,7 +38,7 @@ def _vpn_service(**overrides: object) -> Service:
 def test_open_creates_and_initializes_the_database_file(tmp_path: Path):
     db = tmp_path / "nested" / "services.db"
     assert not db.exists()
-    ServiceRepository.open(db)
+    close_after_test(ServiceRepository.open(db))
     assert db.exists()
 
 
@@ -162,10 +163,10 @@ def test_no_sqlite3_row_crosses_the_repository_boundary(repo: ServiceRepository)
 
 def test_two_repositories_on_one_file_share_the_list(tmp_path: Path):
     db = tmp_path / "shared.db"
-    writer = ServiceRepository.open(db)
+    writer = close_after_test(ServiceRepository.open(db))
     writer.save(_vpn_service())
 
-    reader = ServiceRepository.open(db)
+    reader = close_after_test(ServiceRepository.open(db))
     loaded = reader.load_all()
     assert len(loaded) == 1
     assert loaded[0].host == "vpn.example.net"
@@ -175,9 +176,9 @@ def test_repository_survives_a_reopen(tmp_path: Path):
     """The curated list outlives the process that saved it -- the whole
     point of the storage half."""
     db = tmp_path / "persistent.db"
-    ServiceRepository.open(db).save(_vpn_service())
+    close_after_test(ServiceRepository.open(db)).save(_vpn_service())
 
-    reopened = ServiceRepository.open(db)
+    reopened = close_after_test(ServiceRepository.open(db))
     loaded = reopened.load_all()
     assert len(loaded) == 1
     assert loaded[0].name == "My VPN"
@@ -197,7 +198,7 @@ def test_existing_measurements_are_untouched_by_service_writes(tmp_path: Path):
     measurement_repo_conn.commit()
     measurement_repo_conn.close()
 
-    repo = ServiceRepository.open(db)
+    repo = close_after_test(ServiceRepository.open(db))
     repo.save(_vpn_service())
 
     check = sqlite3.connect(db)
@@ -222,7 +223,7 @@ def test_concurrent_cross_thread_access_never_yields_garbage_rows(tmp_path):
     import threading
     import time
 
-    repo = ServiceRepository.open(tmp_path / "services.db")
+    repo = close_after_test(ServiceRepository.open(tmp_path / "services.db"))
     repo.save(Service(name="Seed", host="1.2.3.4", enabled_checks={ProbeType.ICMP}))
 
     failures: list[str] = []

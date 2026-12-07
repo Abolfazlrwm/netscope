@@ -42,6 +42,7 @@ from netscope.core.models import (
     Severity,
     utcnow,
 )
+from tests.resources import close_after_test
 
 
 def _contains_word(text: str, needle: str) -> bool:
@@ -547,7 +548,7 @@ async def test_services_screen_pins_a_saved_service_before_its_first_check(tmp_p
     """The whole point of the curated list: a saved entry is on the
     board immediately -- dashes for never-measured cells, 'never' for
     last seen -- even with an empty log."""
-    service_repo = ServiceRepository.open(tmp_path / "services.db")
+    service_repo = close_after_test(ServiceRepository.open(tmp_path / "services.db"))
     service_repo.save(Service(name="My VPN", host="vpn.example.net", enabled_checks={ProbeType.ICMP}))
     app = NetScopeTUI(
         container=_fake_container(service_repository=service_repo),
@@ -572,7 +573,7 @@ async def test_services_screen_pins_a_saved_service_before_its_first_check(tmp_p
 async def test_services_screen_joins_saved_and_logged_targets_without_duplicating(tmp_path):
     """A host that is both saved and logged shows exactly once -- the
     pinned row, with the host's real evidence -- never twice."""
-    service_repo = ServiceRepository.open(tmp_path / "services.db")
+    service_repo = close_after_test(ServiceRepository.open(tmp_path / "services.db"))
     service_repo.save(Service(name="My VPN", host="vpn.example.net", enabled_checks={ProbeType.ICMP}))
     now = utcnow()
     rows = [
@@ -601,7 +602,7 @@ async def test_services_screen_joins_saved_and_logged_targets_without_duplicatin
 async def test_services_screen_saves_a_service_from_the_input(tmp_path):
     """'name host' in the input saves through the same use case as
     `netscope service add` (all five checks) and pins the row."""
-    service_repo = ServiceRepository.open(tmp_path / "services.db")
+    service_repo = close_after_test(ServiceRepository.open(tmp_path / "services.db"))
     app = NetScopeTUI(
         container=_fake_container(service_repository=service_repo),
         config=NetScopeConfig(),
@@ -631,7 +632,7 @@ async def test_services_screen_saves_a_multi_word_name_last_word_is_host(tmp_pat
     """Hosts never contain spaces, so the board's grammar is: the last
     word is the host, everything before it is the curated name -- 'My
     VPN vpn.example.net' saves as name 'My VPN'."""
-    service_repo = ServiceRepository.open(tmp_path / "services.db")
+    service_repo = close_after_test(ServiceRepository.open(tmp_path / "services.db"))
     app = NetScopeTUI(
         container=_fake_container(service_repository=service_repo),
         config=NetScopeConfig(),
@@ -944,7 +945,7 @@ async def test_network_screen_degrades_honestly_without_the_databases():
 async def test_services_board_shows_a_markup_like_name_verbatim(tmp_path):
     from rich.text import Text
 
-    service_repo = ServiceRepository.open(tmp_path / "services.db")
+    service_repo = close_after_test(ServiceRepository.open(tmp_path / "services.db"))
     service_repo.save(Service(name="x[/]", host="vpn.example.net", enabled_checks={ProbeType.ICMP}))
     app = NetScopeTUI(
         container=_fake_container(service_repository=service_repo),

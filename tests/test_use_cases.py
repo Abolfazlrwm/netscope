@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 
@@ -45,6 +46,7 @@ from netscope.core.models import (
 )
 from netscope.persistence.baseline_repository import BaselineRepository
 from netscope.persistence.measurement_repository import MeasurementRepository
+from tests.resources import close_after_test
 
 
 @dataclass
@@ -354,7 +356,7 @@ def test_diagnose_service_anomalous_jitter_against_mature_jitter_baseline_is_ser
 
 
 def _imports_of(module) -> tuple[set[str], set[str]]:
-    tree = ast.parse(open(module.__file__, encoding="utf-8").read())
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     top_level, full_paths = set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -850,7 +852,7 @@ class _ScriptedBandwidthProbe:
 
 
 def _speed_container(tmp_path, probe: _ScriptedBandwidthProbe) -> Container:
-    repo = BaselineRepository.open(tmp_path / "speed.db")
+    repo = close_after_test(BaselineRepository.open(tmp_path / "speed.db"))
     return Container(probe_registry=ProbeRegistry(probes={ProbeType.BANDWIDTH: probe}), baseline_repository=repo)
 
 
@@ -1196,7 +1198,7 @@ def test_two_processes_running_rounds_keep_each_others_learning(tmp_path):
             ProbeType.DNS: _FakeProbe(ProbeType.DNS, latency_ms=5.0),
             ProbeType.HTTP: _FakeProbe(ProbeType.HTTP, latency_ms=40.0),
         }
-        container = Container(probe_registry=ProbeRegistry(probes=probes), baseline_repository=BaselineRepository.open(db))
+        container = Container(probe_registry=ProbeRegistry(probes=probes), baseline_repository=close_after_test(BaselineRepository.open(db)))
         return container, NetScopeConfig(public_dns_target=dns_target)
 
     monitor, monitor_config = process("1.1.1.1")
@@ -1208,7 +1210,7 @@ def test_two_processes_running_rounds_keep_each_others_learning(tmp_path):
         run_measurement_round(monitor, monitor_config, baseline=monitor_baseline)
     run_measurement_round(adhoc, adhoc_config, baseline=adhoc_baseline)
 
-    stored = BaselineRepository.open(db).load()
+    stored = close_after_test(BaselineRepository.open(db)).load()
     assert stored.latency["1.1.1.1"].count == 3  # the monitor's learning survived the ad-hoc round
     assert stored.latency["9.9.9.9"].count == 1
     assert stored.latency["example.com"].count == 4  # a target both measured counts every sample
@@ -1222,7 +1224,7 @@ def test_two_processes_running_rounds_keep_each_others_learning(tmp_path):
 def test_record_measurements_appends_to_the_log_and_counts():
     from netscope.app.use_cases import record_measurements
 
-    repo = MeasurementRepository.open(":memory:")
+    repo = close_after_test(MeasurementRepository.open(":memory:"))
     container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=repo)
     measurements = [RawMeasurement(probe_type=ProbeType.ICMP, target="1.1.1.1", success=True, latency_ms=9.0)]
     assert record_measurements(container, measurements) == 1
@@ -1239,7 +1241,7 @@ def test_record_measurements_without_a_log_is_an_honest_no_op():
 def test_run_and_record_round_logs_every_measurement_the_round_learned_from():
     from netscope.app.use_cases import run_and_record_round
 
-    repo = MeasurementRepository.open(":memory:")
+    repo = close_after_test(MeasurementRepository.open(":memory:"))
     probes = {pt: _FakeProbe(pt) for pt in (ProbeType.ICMP, ProbeType.DNS, ProbeType.HTTP)}
     container = Container(probe_registry=ProbeRegistry(probes=probes), measurement_repository=repo)
     config = NetScopeConfig()

@@ -295,10 +295,10 @@ class TestContainerWiring:
 
     def test_build_container_passes_config_through(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         db = self._fixture_db(tmp_path)
-        # Keep the composition root from touching the real home
-        # directory: repositories are stubbed to None via the flags.
+        # No storage: this is about the enrichment wiring, and a
+        # container without repositories opens no database at all.
         container = build_container(
-            with_baseline_persistence=False,
+            with_storage=False,
             with_geo_enrichment=True,
             config=NetScopeConfig(geo_db_path=str(db)),
         )
@@ -307,7 +307,7 @@ class TestContainerWiring:
 
     def test_build_container_without_geo_flag(self, tmp_path: Path) -> None:
         container = build_container(
-            with_baseline_persistence=False,
+            with_storage=False,
             with_geo_enrichment=False,
             config=NetScopeConfig(geo_db_path=str(self._fixture_db(tmp_path))),
         )
@@ -678,7 +678,7 @@ class TestAsnContainerWiring:
         db = self._asn_fixture(tmp_path)
         monkeypatch.setattr("netscope.app.container.DEFAULT_ASN_DB_PATH", tmp_path / "absent.dat")
         container = build_container(
-            with_baseline_persistence=False,
+            with_storage=False,
             with_route_enrichment=True,
             config=NetScopeConfig(asn_db_path=str(db)),
         )
@@ -687,7 +687,7 @@ class TestAsnContainerWiring:
 
     def test_build_container_without_enrichment_flag(self, tmp_path: Path) -> None:
         container = build_container(
-            with_baseline_persistence=False,
+            with_storage=False,
             with_route_enrichment=False,
             config=NetScopeConfig(asn_db_path=str(self._asn_fixture(tmp_path))),
         )

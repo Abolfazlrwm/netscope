@@ -22,6 +22,7 @@ from netscope.adapters.discovery.network_type_classifier import classify_network
 from netscope.app.container import Container, build_container
 from netscope.core.discovery import DiscoveryProvider
 from netscope.core.models import NetworkContext, NetworkInterface, NetworkSnapshot, NetworkType
+from tests.resources import close_after_test
 
 # ---------------------------------------------------------------------------
 # Fake discovery provider works (contract conformance without any real
@@ -247,7 +248,7 @@ def test_discovery_adapter_module_depends_on_core_not_the_reverse():
 
 
 def test_build_container_exposes_a_working_discovery_provider():
-    container = build_container()
+    container = close_after_test(build_container())
     assert isinstance(container.discovery_provider, DiscoveryProvider)
     assert isinstance(container.discovery_provider, PsutilNetworkDiscovery)
 
@@ -279,7 +280,7 @@ def test_container_discovery_provider_snapshot_has_expected_shape_real_adapter_s
     internet access or a real network connection -- but asserts nothing
     about specific interface names/addresses/counts, since those vary by
     machine and must not make this test environment-dependent."""
-    container = build_container()
+    container = close_after_test(build_container())
 
     snapshot = container.discovery_provider.discover()
 

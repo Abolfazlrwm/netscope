@@ -28,6 +28,7 @@ hand, never produced from real probes or a real UserBaseline.
 from __future__ import annotations
 
 import ast
+from pathlib import Path
 
 import pytest
 
@@ -513,7 +514,7 @@ def test_diagnosis_module_only_imports_stdlib_and_netscope_core():
     library, never leaving core."""
     import netscope.core.diagnosis as diagnosis_module
 
-    tree = ast.parse(open(diagnosis_module.__file__, encoding="utf-8").read())
+    tree = ast.parse(Path(diagnosis_module.__file__).read_text(encoding="utf-8"))
     top_level_modules = set()
     full_module_paths = set()
     for node in ast.walk(tree):

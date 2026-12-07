@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from netscope.core.incidents import MonitoringRound, detect_incident
 from netscope.core.models import Diagnosis, Evidence, Hypothesis, Incident, Severity
@@ -267,7 +268,7 @@ def test_incident_confidence_is_traceable_via_the_referenced_diagnosis_not_fabri
 def test_incidents_module_only_imports_stdlib_and_core_models():
     import netscope.core.incidents as incidents_module
 
-    tree = ast.parse(open(incidents_module.__file__, encoding="utf-8").read())
+    tree = ast.parse(Path(incidents_module.__file__).read_text(encoding="utf-8"))
     top_level = set()
     full_paths = set()
     for node in ast.walk(tree):

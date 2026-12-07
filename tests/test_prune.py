@@ -23,6 +23,7 @@ from netscope.persistence.measurement_repository import MeasurementRepository
 from netscope.persistence.route_repository import RouteRepository
 from netscope.persistence.service_repository import ServiceRepository
 from netscope.ui.cli import build_arg_parser, run_prune_command
+from tests.resources import close_after_test
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
@@ -31,10 +32,10 @@ def _container(tmp_path):
     db = tmp_path / "netscope.db"
     container = Container(
         probe_registry=ProbeRegistry(probes={}),
-        measurement_repository=MeasurementRepository.open(db),
-        baseline_repository=BaselineRepository.open(db),
-        service_repository=ServiceRepository.open(db),
-        route_repository=RouteRepository.open(db),
+        measurement_repository=close_after_test(MeasurementRepository.open(db)),
+        baseline_repository=close_after_test(BaselineRepository.open(db)),
+        service_repository=close_after_test(ServiceRepository.open(db)),
+        route_repository=close_after_test(RouteRepository.open(db)),
     )
     for days_ago in (200, 120, 95, 10, 1):
         container.measurement_repository.save(
@@ -89,7 +90,7 @@ def test_vacuum_reports_the_size_before_and_after(tmp_path):
 
 
 def test_a_window_under_one_day_is_refused():
-    container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=MeasurementRepository.open(":memory:"))
+    container = Container(probe_registry=ProbeRegistry(probes={}), measurement_repository=close_after_test(MeasurementRepository.open(":memory:")))
     with pytest.raises(ValueError):
         prune_history(container, older_than_days=0)
 
