@@ -14,6 +14,7 @@ dev extra) -- skipped cleanly otherwise.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 import time
@@ -1197,3 +1198,50 @@ def test_textual_run_returns_only_after_thread_workers_finish():
 
     _QuitsWhileAWorkerRuns().run(headless=True)
     assert finished == [True]
+
+
+async def test_round_requests_do_not_start_or_queue_another_round_while_busy():
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow_round(container, config, gateway):
+        calls.append(gateway)
+        entered.set()
+        assert release.wait(timeout=60)
+        return _healthy_round()
+
+    app = NetScopeTUI(container=_fake_container(), config=NetScopeConfig(), interval=3600, round_fn=slow_round)
+    async with app.run_test() as pilot:
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            # Drive the timer callback and the real dashboard action directly:
+            # waiting for Pilot's idle state here would also wait for our worker.
+            for _ in range(3):
+                app.request_round()
+            app.screen.action_round()
+        finally:
+            release.set()
+        await app.workers.wait_for_complete()
+        await _wait_for_rounds(pilot, app, 1)
+        assert len(calls) == app.round_count == 1
+        app.request_round()
+        assert await _wait_for_rounds(pilot, app, 2)
+
+
+async def test_failed_round_can_be_retried_without_recording_a_sample():
+    calls = []
+
+    def recovering_round(container, config, gateway):
+        calls.append(gateway)
+        if len(calls) == 1:
+            raise RuntimeError("temporarily unavailable")
+        return _healthy_round()
+
+    app = NetScopeTUI(container=_fake_container(), config=NetScopeConfig(), interval=3600, round_fn=recovering_round)
+    async with app.run_test() as pilot:
+        await _wait_for(lambda: "temporarily unavailable" in _log_text(app, "#log"), pilot)
+        assert app.round_count == 0
+        await pilot.press("r")
+        assert await _wait_for_rounds(pilot, app, 1)
+        assert len(calls) == 2
