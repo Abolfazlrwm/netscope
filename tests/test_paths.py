@@ -65,3 +65,19 @@ def test_the_real_cli_reads_its_config_from_netscope_home(tmp_path):
     assert result.returncode == 2
     flat = " ".join(result.stdout.split())
     assert "bandwidth_seconds must be a positive number" in flat
+
+
+def test_the_suite_runs_against_a_throwaway_data_directory():
+    """tests/conftest.py points NETSCOPE_HOME at a temporary directory
+    before netscope is imported, so the defaults resolved at import time
+    never name the developer's real ~/.netscope -- running the suite must
+    not open (or migrate) their database or read their config."""
+    from netscope.app import config as config_module
+    from netscope.app import container as container_module
+    from tests.conftest import SESSION_DATA_DIR
+
+    real_home_data = Path.home() / ".netscope"
+    assert Path(os.environ[paths.ENV_VAR]) == SESSION_DATA_DIR
+    assert real_home_data != SESSION_DATA_DIR
+    assert container_module.DEFAULT_DATABASE_PATH == SESSION_DATA_DIR / "netscope.db"
+    assert config_module.DEFAULT_CONFIG_PATH == SESSION_DATA_DIR / "config.toml"
