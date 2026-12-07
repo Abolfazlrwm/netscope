@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.24.2] — 2026-12-07
+
+- Refusing a database from a newer NetScope no longer switches its journal
+  mode. The compatibility check runs before SQLite can modify the file header.
+  There is no schema migration in this release.
+- Dashboard and evidence-screen refreshes no longer start a second round while
+  one is running. Timer ticks are skipped rather than queued; a manual request
+  explains that the current round is still in progress. Failed rounds can be
+  retried and are not counted as successful readings.
+- CI now measures the dashboard along with the rest of the package, enforces a
+  90% statement-coverage floor, validates distribution metadata, and installs
+  the built wheel in a clean environment outside the checkout.
+- The release job now fails if all five upload attempts fail. Bandwidth tests
+  use a controlled clock to verify the sampling window independently of machine load.
+
 ## [0.24.1] — 2026-12-07
 
 A resource-hygiene patch, found while verifying 0.24.0: NetScope never
