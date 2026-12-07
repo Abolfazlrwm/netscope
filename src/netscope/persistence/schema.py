@@ -414,9 +414,12 @@ def create_connection(db_path: Path | str) -> sqlite3.Connection:
     except (OSError, sqlite3.Error) as exc:
         raise DatabaseOpenError(f"cannot open {path}: {exc}") from exc
     try:
+        # WAL persists in the database header. Only change it after the
+        # schema check has accepted the file; even a rejected open must
+        # leave a database from a newer release byte-for-byte unchanged.
+        initialize_database(conn)
         if str(path) != ":memory:":
             _enable_wal(conn)
-        initialize_database(conn)
     except IncompatibleSchemaError:
         conn.close()  # never leak a connection to a file we refused to open
         raise
