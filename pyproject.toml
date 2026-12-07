@@ -126,4 +126,7 @@ no_implicit_optional = true
 # ---------------------------------------------------------------------------
 [tool.coverage.run]
 source = ["src/netscope"]
-omit = ["src/netscope/ui/tui/*"]
+
+[tool.coverage.report]
+precision = 2
+fail_under = 90
