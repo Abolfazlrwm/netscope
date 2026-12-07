@@ -11,7 +11,7 @@ server.
 
 from __future__ import annotations
 
-import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -20,18 +20,18 @@ from netscope.core.models import ProbeErrorType, ProbeType
 from netscope.probes import bandwidth_probe
 
 
-def _fake_stream(chunks: list[bytes], delay_s: float = 0.0):
-    """Build a replacement for _iter_download_chunks that yields
-    `chunks` (optionally sleeping between them so the sampler sees
-    real elapsed time), counting nothing itself."""
+def _install_stream(monkeypatch, chunks: list[bytes], *, step_s: float = 0.03125):
+    """Advance the probe's monotonic clock only when the next chunk arrives."""
+    now = 0.0
 
     def stream(url: str, timeout: float):
+        nonlocal now
         for chunk in chunks:
-            if delay_s:
-                time.sleep(delay_s)
+            now += step_s
             yield chunk
 
-    return stream
+    monkeypatch.setattr(bandwidth_probe, "time", SimpleNamespace(perf_counter=lambda: now))
+    monkeypatch.setattr(bandwidth_probe, "_iter_download_chunks", stream)
 
 
 # ---------------------------------------------------------------------------
@@ -39,20 +39,21 @@ def _fake_stream(chunks: list[bytes], delay_s: float = 0.0):
 # ---------------------------------------------------------------------------
 
 
-def test_measure_reports_success_with_evidence(monkeypatch):
+@pytest.mark.parametrize(("duration_s", "expected_chunks"), [(0.5, 10), (0.125, 4)])
+def test_measure_reports_success_with_evidence(monkeypatch, duration_s, expected_chunks):
     chunks = [b"x" * 65536 for _ in range(10)]
-    monkeypatch.setattr(bandwidth_probe, "_iter_download_chunks", _fake_stream(chunks, delay_s=0.02))
+    _install_stream(monkeypatch, chunks)
 
-    result = bandwidth_probe.measure("https://speed.example/down", duration_s=0.5, sample_interval_s=0.05)
+    result = bandwidth_probe.measure("https://speed.example/down", duration_s=duration_s, sample_interval_s=0.0625)
 
     assert result.success is True
     assert result.probe_type is ProbeType.BANDWIDTH
     assert result.target == "https://speed.example/down"
-    assert result.extra["bytes_transferred"] == 10 * 65536
+    assert result.extra["bytes_transferred"] == expected_chunks * 65536
     assert result.extra["throughput_mbps"] > 0
     assert result.extra["peak_mbps"] >= result.extra["throughput_mbps"]
-    assert result.extra["sample_count"] >= 1
-    assert result.extra["duration_s"] < 2.0  # the window is respected (+ slack for slow CI)
+    assert result.extra["sample_count"] == expected_chunks // 2
+    assert result.extra["duration_s"] == round(expected_chunks * 0.03125, 2)
     # A bandwidth measurement must never pose as a latency reading --
     # that is what keeps it out of the latency baseline and the score.
     assert result.latency_ms is None
@@ -62,7 +63,7 @@ def test_measure_falls_back_to_one_aggregate_sample_when_body_ends_first(monkeyp
     """A small endpoint whose body finishes long before the window is a
     legitimate result: bytes over actual elapsed time, not an error."""
     chunks = [b"y" * 100_000 for _ in range(3)]
-    monkeypatch.setattr(bandwidth_probe, "_iter_download_chunks", _fake_stream(chunks))
+    _install_stream(monkeypatch, chunks)
 
     result = bandwidth_probe.measure("https://speed.example/down", duration_s=30.0)
 
@@ -157,7 +158,7 @@ def test_measure_reports_probe_unavailable_without_httpx(monkeypatch):
 
 def test_summarize_flat_json_view_for_success(monkeypatch):
     chunks = [b"q" * 50_000 for _ in range(4)]
-    monkeypatch.setattr(bandwidth_probe, "_iter_download_chunks", _fake_stream(chunks))
+    _install_stream(monkeypatch, chunks)
     result = bandwidth_probe.measure("https://speed.example/down", duration_s=0.2)
 
     view = bandwidth_probe.summarize(result)
@@ -197,7 +198,7 @@ def test_summarize_carries_baseline_context_only_when_attached(monkeypatch):
     """The four baseline keys appear exactly when the speed use case
     attached them -- a probe-only measurement keeps the v0.3 shape."""
     chunks = [b"q" * 50_000 for _ in range(4)]
-    monkeypatch.setattr(bandwidth_probe, "_iter_download_chunks", _fake_stream(chunks))
+    _install_stream(monkeypatch, chunks)
     plain = bandwidth_probe.measure("https://speed.example/down", duration_s=0.2)
     assert "verdict" not in bandwidth_probe.summarize(plain)
 
