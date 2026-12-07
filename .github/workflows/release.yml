@@ -43,7 +43,13 @@ jobs:
           # Upload with retries for the same race window; --clobber makes
           # a re-run of this job idempotent.
           for attempt in 1 2 3 4 5; do
-            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber && break
-            echo "upload attempt $attempt failed; retrying in 5s"
-            sleep 5
+            if gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "upload attempt $attempt failed; retrying in 5s" >&2
+              sleep 5
+            fi
           done
+          echo "Could not attach distributions after 5 attempts" >&2
+          exit 1
