@@ -362,6 +362,10 @@ by nature, and its result is throughput evidence, not a latency reading.
 
 ## `netscope tui`
 
+Only one dashboard measurement round runs at a time. If the interval expires
+before a round finishes, that tick is skipped. Pressing `r` on the dashboard or
+evidence screen while busy shows a notice; it does not queue another round.
+
 Launch the live six-screen dashboard (v0.6). Requires the extra:
 `pip install -e ".[tui]"`.
 
