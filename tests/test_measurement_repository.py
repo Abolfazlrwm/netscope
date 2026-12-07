@@ -16,15 +16,17 @@ from __future__ import annotations
 import ast
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from netscope.core.models import ProbeErrorType, ProbeType, RawMeasurement
 from netscope.persistence.measurement_repository import MeasurementRepository
+from tests.resources import close_after_test
 
 
 def _repo() -> MeasurementRepository:
-    return MeasurementRepository.open(":memory:")
+    return close_after_test(MeasurementRepository.open(":memory:"))
 
 
 def _measurement(**overrides) -> RawMeasurement:
@@ -289,7 +291,7 @@ def test_core_modules_do_not_import_sqlite3():
         netscope.core.scoring,
         netscope.core.baseline,
     ):
-        tree = ast.parse(open(module.__file__, encoding="utf-8").read())
+        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
         imported = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -302,7 +304,7 @@ def test_core_modules_do_not_import_sqlite3():
 def test_measurement_repository_does_not_import_ui_or_adapters():
     import netscope.persistence.measurement_repository as module
 
-    tree = ast.parse(open(module.__file__, encoding="utf-8").read())
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     full_paths = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -645,11 +647,11 @@ def test_history_query_uses_parameterized_sql_not_string_interpolation():
 
 
 def test_targets_loose_scan_returns_every_distinct_target_sorted():
-    repo = MeasurementRepository.open(":memory:")
+    repo = close_after_test(MeasurementRepository.open(":memory:"))
     for target in ["b.example", "a.example", "https://c.example/", "b.example", "a.example", "192.0.2.1"]:
         repo.save(RawMeasurement(probe_type=ProbeType.ICMP, target=target, success=True, latency_ms=1.0))
     assert repo.targets() == sorted({"b.example", "a.example", "https://c.example/", "192.0.2.1"})
 
 
 def test_targets_of_an_empty_log_is_empty():
-    assert MeasurementRepository.open(":memory:").targets() == []
+    assert close_after_test(MeasurementRepository.open(":memory:")).targets() == []

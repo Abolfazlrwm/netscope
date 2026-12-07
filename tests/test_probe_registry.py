@@ -20,6 +20,7 @@ from netscope.adapters.probes.traceroute_adapter import TracerouteProbeAdapter
 from netscope.app.container import Container, build_container
 from netscope.core.models import ProbeType, RawMeasurement
 from netscope.core.ports import Probe
+from tests.resources import close_after_test
 
 # ---------------------------------------------------------------------------
 # Registry returns the correct adapter
@@ -224,7 +225,7 @@ def test_registry_module_does_not_import_network_libraries_directly():
 
 
 def test_build_container_returns_a_container_with_a_probe_registry():
-    container = build_container()
+    container = close_after_test(build_container())
     assert isinstance(container, Container)
     assert isinstance(container.probe_registry, ProbeRegistry)
 
@@ -233,7 +234,7 @@ def test_build_container_registry_has_every_default_probe_working():
     """Updated by TASK-019 to include TRACEROUTE alongside
     ICMP/DNS/HTTP/TCP/TLS, and by v0.3 with BANDWIDTH -- every
     ProbeType member now works."""
-    container = build_container()
+    container = close_after_test(build_container())
     for probe_type in ProbeType:
         probe = container.probe_registry.get(probe_type)
         assert isinstance(probe, Probe)

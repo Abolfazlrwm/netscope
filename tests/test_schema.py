@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import ast
 import sqlite3
+from pathlib import Path
 
 import pytest
 
 from netscope.persistence.schema import SCHEMA_VERSION, create_connection, get_schema_version, initialize_database
+from tests.resources import close_after_test
 
 
 def _fresh_connection() -> sqlite3.Connection:
-    return sqlite3.connect(":memory:")
+    return close_after_test(sqlite3.connect(":memory:"))
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +268,7 @@ def test_create_connection_creates_parent_directory_for_a_file_path(tmp_path):
 
 
 def _imports_of(module) -> set[str]:
-    tree = ast.parse(open(module.__file__, encoding="utf-8").read())
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     modules = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

@@ -10,14 +10,21 @@ contributions are reviewed against it.
 git clone https://github.com/Abolfazlrwm/netscope
 cd netscope
 make install     # or: pip install -e ".[tui,dev]"
-make test        # pytest — fully offline, should take ~2 seconds
+make test        # pytest — fully offline, about 40 seconds
 make lint        # ruff check + format check
 make typecheck   # mypy
 ```
 
 The test suite is **fully offline**: every probe is a scripted fake.
-CI runs the same suite on Linux/macOS/Windows across Python 3.11–3.13,
-so please don't add tests that require real network access.
+CI runs the same suite on Linux and Windows across Python 3.11–3.13, plus
+a job that installs every declared dependency floor, so please don't add
+tests that require real network access.
+
+The suite never touches your own NetScope data: `tests/conftest.py`
+points `NETSCOPE_HOME` at a throwaway directory for the whole session.
+A test that opens a repository, a `Container` or a raw SQLite connection
+registers it with `tests.resources.close_after_test(...)` (or closes it
+itself), so the run stays free of `ResourceWarning`s.
 
 ## The architecture rules (enforced by tests)
 

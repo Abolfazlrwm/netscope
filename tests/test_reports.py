@@ -36,12 +36,13 @@ from netscope.app.use_cases import (
 from netscope.core.models import ProbeErrorType, ProbeType, RawMeasurement
 from netscope.persistence.measurement_repository import MeasurementRepository
 from netscope.ui.cli import build_arg_parser, run_report_command
+from tests.resources import close_after_test
 
 UNTIL = datetime(2026, 11, 8, 22, 0, 0, tzinfo=UTC)
 
 
 def _repo() -> MeasurementRepository:
-    return MeasurementRepository.open(":memory:")
+    return close_after_test(MeasurementRepository.open(":memory:"))
 
 
 def _m(**overrides) -> RawMeasurement:

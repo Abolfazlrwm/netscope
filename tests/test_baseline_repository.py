@@ -11,6 +11,7 @@ import pytest
 
 from netscope.core.baseline import MetricBaseline, UserBaseline
 from netscope.persistence.baseline_repository import BaselineRepository
+from tests.resources import close_after_test
 
 
 @pytest.fixture()
@@ -129,7 +130,7 @@ def test_metric_baseline_direct_construction_still_works():
 def test_throughput_baseline_round_trips_exactly(tmp_path):
     """Welford-exact like latency: count/mean/m2 survive save+load with
     no drift, and the latency rows next to them are untouched."""
-    repository = BaselineRepository.open(tmp_path / "tput.db")
+    repository = close_after_test(BaselineRepository.open(tmp_path / "tput.db"))
     baseline = UserBaseline()
     for v in [88.0, 92.0, 95.0]:
         baseline.observe_throughput("https://speed.example/down", v)
@@ -147,7 +148,7 @@ def test_throughput_baseline_round_trips_exactly(tmp_path):
 def test_saving_an_empty_throughput_store_clears_old_rows(tmp_path):
     """save() mirrors the in-memory object exactly -- a cleared store
     must not leave orphaned rows behind."""
-    repository = BaselineRepository.open(tmp_path / "tput-clear.db")
+    repository = close_after_test(BaselineRepository.open(tmp_path / "tput-clear.db"))
     baseline = UserBaseline()
     baseline.observe_throughput("t", 50.0)
     repository.save(baseline)
@@ -161,7 +162,7 @@ def test_jitter_baseline_round_trips_exactly(tmp_path):
     """v0.13, Welford-exact like its latency/loss/throughput siblings:
     count/mean/m2 survive save+load with no drift, and the stores next
     to it are untouched."""
-    repository = BaselineRepository.open(tmp_path / "jitter.db")
+    repository = close_after_test(BaselineRepository.open(tmp_path / "jitter.db"))
     baseline = UserBaseline()
     for v in [2.0, 2.2, 1.8, 2.1, 2.0]:
         baseline.observe_jitter("gw", v)
@@ -179,7 +180,7 @@ def test_jitter_baseline_round_trips_exactly(tmp_path):
 def test_saving_an_empty_jitter_store_clears_old_rows(tmp_path):
     """save() mirrors the in-memory object exactly -- a cleared jitter
     store must not leave orphaned rows behind."""
-    repository = BaselineRepository.open(tmp_path / "jitter-clear.db")
+    repository = close_after_test(BaselineRepository.open(tmp_path / "jitter-clear.db"))
     baseline = UserBaseline()
     baseline.observe_jitter("t", 2.0)
     repository.save(baseline)
@@ -234,7 +235,7 @@ def test_two_processes_learning_concurrently_lose_nothing(tmp_path):
     process_a.merge(_delta("monitored.example", [20.0] * 10))
     process_b.merge(_delta("other.example", [50.0]))
     process_b.merge(_delta("monitored.example", [22.0]))  # B also measured A's target
-    stored = BaselineRepository.open(db).load()
+    stored = close_after_test(BaselineRepository.open(db)).load()
     assert set(stored.latency) == {"monitored.example", "other.example"}
     assert stored.latency["monitored.example"].count == 11
     process_a.close()
@@ -297,4 +298,4 @@ def test_concurrent_merges_from_separate_connections_count_every_sample(tmp_path
         thread.start()
     for thread in threads:
         thread.join()
-    assert BaselineRepository.open(db).load().latency["shared"].count == 3 * rounds
+    assert close_after_test(BaselineRepository.open(db)).load().latency["shared"].count == 3 * rounds
