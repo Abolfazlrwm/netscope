@@ -27,6 +27,7 @@ import ast
 import csv
 import json
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError
@@ -1843,3 +1844,84 @@ def test_monitor_keeps_running_when_the_log_cannot_be_written(capsys):
     assert code == 0
     assert out.count("measured, but not saved to the log") == 3
     assert out.count("score  95.0") == 3 or out.count("score 95.0") == 3  # every round still shown
+
+
+# ---------------------------------------------------------------------------
+# v0.24.1: main() closes the database after every command
+# ---------------------------------------------------------------------------
+
+
+class _TrackedContainer(Container):
+    """A real Container that remembers whether close() ran."""
+
+    closed: bool = False
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
+
+
+def _main_with(monkeypatch, argv, container, **replacements):
+    import netscope.ui.cli as cli_module
+    from netscope.ui.cli import main
+
+    monkeypatch.setattr(cli_module, "load_config", lambda: NetScopeConfig())
+    monkeypatch.setattr(cli_module, "build_container", lambda **kwargs: container)
+    for name, replacement in replacements.items():
+        monkeypatch.setattr(cli_module, name, replacement)
+    monkeypatch.setattr("sys.argv", ["netscope", *argv])
+    return main()
+
+
+def test_main_closes_the_database_after_the_command(tmp_path, monkeypatch, capsys):
+    from netscope.persistence.service_repository import ServiceRepository
+
+    service_repository = ServiceRepository.open(tmp_path / "netscope.db")
+    container = _TrackedContainer(probe_registry=ProbeRegistry(probes={}), service_repository=service_repository)
+    with pytest.raises(SystemExit) as exit_info:
+        _main_with(monkeypatch, ["service", "list"], container)
+    assert exit_info.value.code == 0
+    assert container.closed
+    with pytest.raises(sqlite3.ProgrammingError):
+        service_repository.load_all()  # the connection really is closed
+
+
+def test_main_closes_the_database_after_ctrl_c(monkeypatch, capsys):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    container = _TrackedContainer(probe_registry=ProbeRegistry(probes={}))
+    with pytest.raises(SystemExit) as exit_info:
+        _main_with(monkeypatch, ["diagnose"], container, run_diagnose_command=interrupted)
+    assert exit_info.value.code == 130
+    assert container.closed
+
+
+def test_main_closes_the_database_even_when_a_command_crashes(monkeypatch):
+    def crashing(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    container = _TrackedContainer(probe_registry=ProbeRegistry(probes={}))
+    with pytest.raises(RuntimeError, match="unexpected"):
+        _main_with(monkeypatch, ["diagnose"], container, run_diagnose_command=crashing)
+    assert container.closed
+
+
+def test_the_doctor_closes_its_storage_free_fallback_container(monkeypatch, capsys):
+    import netscope.ui.cli as cli_module
+
+    _patch_main_ambient(monkeypatch, storage_error="file is not a database")
+    fallback = _TrackedContainer(probe_registry=ProbeRegistry(probes={}))
+    real_fake = cli_module.build_container
+
+    def build(**kwargs):
+        if kwargs.get("with_storage", True):
+            return real_fake(**kwargs)  # raises StorageUnavailableError
+        return fallback
+
+    monkeypatch.setattr(cli_module, "build_container", build)
+    monkeypatch.setattr("sys.argv", ["netscope", "doctor", "--json"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli_module.main()
+    assert exit_info.value.code == 1
+    assert fallback.closed

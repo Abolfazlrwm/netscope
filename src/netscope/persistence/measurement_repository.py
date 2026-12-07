@@ -330,4 +330,8 @@ class MeasurementRepository:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def close(self) -> None:
-        self._conn.close()
+        """Close the connection (v0.24.1: under the lock, so a close never
+        pulls the connection out from under an access still running on
+        another thread). Closing twice is harmless."""
+        with self._lock:
+            self._conn.close()

@@ -1397,7 +1397,14 @@ def run_tui_command(config: NetScopeConfig | None = None) -> int:
         console().print(f"[red]The TUI requires the 'tui' extra:[/red] {escape('pip install netscope[tui]')}")
         console().print(f"[dim]({escape(str(exc))})[/dim]")
         return 1
-    NetScopeTUI(config=config if config is not None else load_config()).run()
+    app = NetScopeTUI(config=config if config is not None else load_config())
+    try:
+        app.run()
+    finally:
+        # Textual's run() returns only once the thread workers have
+        # finished, so no round can still be using the connections the
+        # shell opened (v0.24.1).
+        app.close_container()
     return 0
 
 
@@ -1548,9 +1555,9 @@ def main() -> None:
             # The doctor exists to diagnose a broken install -- including
             # a broken database -- so it runs without storage and reports
             # the failure as a row, instead of dying before it can speak.
-            raise SystemExit(
-                run_doctor_command(build_container(config=config, with_storage=False), config, json_output=args.json, database_error=str(exc))
-            ) from None
+            with build_container(config=config, with_storage=False) as offline_container:
+                doctor_exit_code = run_doctor_command(offline_container, config, json_output=args.json, database_error=str(exc))
+            raise SystemExit(doctor_exit_code) from None
         console().print(f"[red]netscope: the local measurement database cannot be opened:[/red] {escape(str(exc))}")
         console().print("[dim]run [bold]netscope doctor[/bold] for a full diagnosis of the install[/dim]")
         raise SystemExit(2) from None
@@ -1563,6 +1570,11 @@ def main() -> None:
         # catches its own interrupt to print its summary first.)
         console().print()
         raise SystemExit(130) from None
+    finally:
+        # The database connections are released here -- after a clean
+        # run, an error and Ctrl+C alike -- not left to the garbage
+        # collector at interpreter exit (v0.24.1).
+        container.close()
     raise SystemExit(exit_code)
 
 

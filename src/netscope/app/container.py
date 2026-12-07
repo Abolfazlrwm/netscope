@@ -198,6 +198,40 @@ class Container:
             return self.baseline_repository.load()
         return UserBaseline()
 
+    def close(self) -> None:
+        """Release the SQLite connections the repositories hold (v0.24.1).
+
+        build_container() opens one connection per repository, and before
+        this nothing ever closed them: every command left them to the
+        garbage collector (Python 3.13 flags exactly that with a
+        ResourceWarning). Whoever builds a Container closes it -- the CLI
+        after every command, the TUI when it exits.
+
+        Every repository is closed even when an earlier one fails; the
+        first failure is re-raised afterwards. A repository without a
+        close() (the ports do not require one -- test fakes) is skipped,
+        and closing twice is harmless. The enrichment lookups need
+        nothing: the MaxMind and ipasn readers hold their data in memory,
+        not an open file."""
+        first_error: Exception | None = None
+        for repository in (self.measurement_repository, self.baseline_repository, self.service_repository, self.route_repository):
+            close = getattr(repository, "close", None)
+            if close is None:
+                continue
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001 -- close the rest first, then report
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self) -> Container:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
 
 class StorageUnavailableError(RuntimeError):
     """The local measurement database could not be opened -- an
@@ -234,7 +268,10 @@ def build_container(
     Raises StorageUnavailableError when the database cannot be opened
     (v0.24). `with_storage=False` wires no repositories at all -- what
     `netscope doctor` falls back to so it can still examine (and report)
-    an install whose database is the broken part."""
+    an install whose database is the broken part.
+
+    The caller owns the result and closes it -- `container.close()`, or
+    `with build_container() as container:` (v0.24.1)."""
     geo_config = config if config is not None else NetScopeConfig()
     measurement_repository: MeasurementRepository | None = None
     baseline_repository: BaselineRepository | None = None
@@ -246,8 +283,16 @@ def build_container(
             baseline_repository = BaselineRepository.open(DEFAULT_DATABASE_PATH) if with_baseline_persistence else None
             service_repository = ServiceRepository.open(DEFAULT_DATABASE_PATH)
             route_repository = RouteRepository.open(DEFAULT_DATABASE_PATH)
-        except DatabaseOpenError as exc:
-            raise StorageUnavailableError(str(exc)) from exc
+        except BaseException as exc:
+            # Whatever stopped the wiring part-way, the connections it had
+            # already opened are closed here, not left to the garbage
+            # collector -- no Container exists yet to close them (v0.24.1).
+            for opened in (measurement_repository, baseline_repository, service_repository, route_repository):
+                if opened is not None:
+                    opened.close()
+            if isinstance(exc, DatabaseOpenError):
+                raise StorageUnavailableError(str(exc)) from exc
+            raise
     return Container(
         probe_registry=ProbeRegistry(),
         discovery_provider=PsutilNetworkDiscovery(),

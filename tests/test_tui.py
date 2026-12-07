@@ -15,6 +15,8 @@ dev extra) -- skipped cleanly otherwise.
 from __future__ import annotations
 
 import re
+import threading
+import time
 from datetime import timedelta
 
 import pytest
@@ -731,10 +733,13 @@ def test_tui_command_passes_the_loaded_config(monkeypatch):
         def run(self):
             handed["ran"] = True
 
+        def close_container(self):
+            handed["closed"] = True  # v0.24.1: the command closes what the shell opened
+
     monkeypatch.setattr("netscope.ui.cli.load_config", lambda: cfg)
     monkeypatch.setattr("netscope.ui.tui.app.NetScopeTUI", _FakeTUI)
     assert run_tui_command() == 0
-    assert handed == {"config": cfg, "ran": True}
+    assert handed == {"config": cfg, "ran": True, "closed": True}
 
 
 async def test_tui_checks_table_shows_where_the_target_lives():
@@ -1063,3 +1068,131 @@ async def test_the_dashboards_default_round_records_what_it_measured(monkeypatch
     async with app.run_test(size=(130, 40)) as pilot:
         assert await _wait_for_rounds(pilot, app, 1)
     assert len(calls) >= 1
+
+
+# ---------------------------------------------------------------------------
+# v0.24.1: the shell builds its container once, and closes it on exit
+# ---------------------------------------------------------------------------
+
+
+class _ClosingContainer(Container):
+    """A real Container that remembers whether close() ran."""
+
+    closed: bool = False
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
+
+
+def test_the_lazy_container_is_built_once_under_concurrent_access(monkeypatch):
+    """The first round's worker and the dashboard's discovery worker both
+    reach for the container at startup; each used to be able to build --
+    and open the database for -- a container of its own."""
+    import netscope.ui.tui.app as app_module
+
+    builds: list[Container] = []
+
+    def slow_build(**kwargs):
+        time.sleep(0.05)  # widen the window the startup workers raced through
+        container = Container(probe_registry=ProbeRegistry(probes={}))
+        builds.append(container)
+        return container
+
+    monkeypatch.setattr(app_module, "build_container", slow_build)
+    app = NetScopeTUI(config=NetScopeConfig())
+    start_together = threading.Barrier(8)
+    seen: list[Container] = []
+
+    def reach_for_the_container() -> None:
+        start_together.wait()
+        seen.append(app.container)
+
+    workers = [threading.Thread(target=reach_for_the_container) for _ in range(8)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert len(builds) == 1
+    assert len(seen) == 8 and all(container is builds[0] for container in seen)
+
+
+def test_close_container_closes_the_container_the_shell_built(monkeypatch):
+    import netscope.ui.tui.app as app_module
+
+    built = _ClosingContainer(probe_registry=ProbeRegistry(probes={}))
+    monkeypatch.setattr(app_module, "build_container", lambda **kwargs: built)
+    app = NetScopeTUI(config=NetScopeConfig())
+    assert app.container is built
+    app.close_container()
+    assert built.closed
+
+
+def test_close_container_leaves_an_injected_container_to_its_owner():
+    injected = _ClosingContainer(probe_registry=ProbeRegistry(probes={}))
+    NetScopeTUI(container=injected, config=NetScopeConfig()).close_container()
+    assert not injected.closed
+
+
+def test_close_container_before_any_round_builds_nothing(monkeypatch):
+    import netscope.ui.tui.app as app_module
+
+    def unexpected_build(**kwargs):
+        raise AssertionError("closing must not open a database")
+
+    monkeypatch.setattr(app_module, "build_container", unexpected_build)
+    NetScopeTUI(config=NetScopeConfig()).close_container()
+
+
+def test_run_tui_command_closes_the_container_after_the_app_exits(monkeypatch):
+    import netscope.ui.tui.app as app_module
+
+    built = _ClosingContainer(probe_registry=ProbeRegistry(probes={}))
+    monkeypatch.setattr(app_module, "build_container", lambda **kwargs: built)
+
+    def a_session_with_one_round(self) -> None:
+        assert self.container is built
+
+    monkeypatch.setattr(NetScopeTUI, "run", a_session_with_one_round)
+    assert run_tui_command(NetScopeConfig()) == 0
+    assert built.closed
+
+
+def test_run_tui_command_closes_the_container_when_the_app_crashes(monkeypatch):
+    import netscope.ui.tui.app as app_module
+
+    built = _ClosingContainer(probe_registry=ProbeRegistry(probes={}))
+    monkeypatch.setattr(app_module, "build_container", lambda **kwargs: built)
+
+    def a_crashing_session(self) -> None:
+        assert self.container is built
+        raise RuntimeError("terminal went away")
+
+    monkeypatch.setattr(NetScopeTUI, "run", a_crashing_session)
+    with pytest.raises(RuntimeError, match="terminal went away"):
+        run_tui_command(NetScopeConfig())
+    assert built.closed
+
+
+def test_textual_run_returns_only_after_thread_workers_finish():
+    """The contract close_container() relies on: run_tui_command closes the
+    connections as soon as App.run() returns, which is safe only because
+    Textual waits for thread workers (a round still measuring when the
+    user quits) before run() returns. Verified on textual 6.0 and 8.x."""
+    from textual import work
+    from textual.app import App
+
+    finished: list[bool] = []
+
+    class _QuitsWhileAWorkerRuns(App):
+        def on_mount(self) -> None:
+            self.slow_round()
+            self.set_timer(0.05, self.exit)
+
+        @work(thread=True)
+        def slow_round(self) -> None:
+            time.sleep(0.3)
+            finished.append(True)
+
+    _QuitsWhileAWorkerRuns().run(headless=True)
+    assert finished == [True]

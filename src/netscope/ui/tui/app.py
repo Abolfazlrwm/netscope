@@ -39,6 +39,7 @@ offline pattern tests/test_tui.py has used since v0.2.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -101,6 +102,11 @@ class NetScopeTUI(App):
     ):
         super().__init__()
         self._container = container
+        # An injected container belongs to its caller; one this shell
+        # builds itself (the lazy wiring below) is the shell's to close
+        # (v0.24.1). The lock makes that lazy build happen exactly once.
+        self._owns_container = container is None
+        self._container_lock = threading.Lock()
         self._config = config
         self._interval = interval
         self._round_fn = round_fn
@@ -125,13 +131,32 @@ class NetScopeTUI(App):
     @property
     def container(self) -> Container:
         if self._container is None:
-            # The lazy build is NOT config-free: the shell's own config
-            # (injected by the CLI, else the built-in default) feeds the
-            # enrichment wiring exactly as it does for every command --
-            # a TUI whose geo/ASN wiring ignored config.toml would be a
-            # second-class citizen in its own tool (v0.16).
-            self._container = build_container(config=self.config)
+            # Double-checked under the lock (v0.24.1): the first round's
+            # worker and the dashboard's discovery worker both reach for
+            # the container at startup, and each used to be able to build
+            # -- and open the database for -- a container of its own.
+            with self._container_lock:
+                if self._container is None:
+                    # The lazy build is NOT config-free: the shell's own
+                    # config (injected by the CLI, else the built-in
+                    # default) feeds the enrichment wiring exactly as it
+                    # does for every command -- a TUI whose geo/ASN wiring
+                    # ignored config.toml would be a second-class citizen
+                    # in its own tool (v0.16).
+                    self._container = build_container(config=self.config)
         return self._container
+
+    def close_container(self) -> None:
+        """Close the database connections of the container this shell
+        built itself (v0.24.1); an injected container is left to its
+        owner. Called once the app has exited: Textual's run() returns
+        only after the thread workers have finished, so no round or
+        screen worker can still be using the connections."""
+        with self._container_lock:
+            if not self._owns_container or self._container is None:
+                return
+            container, self._container = self._container, None
+        container.close()
 
     @property
     def gateway(self) -> str | None:
