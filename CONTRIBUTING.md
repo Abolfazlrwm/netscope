@@ -11,6 +11,7 @@ git clone https://github.com/Abolfazlrwm/netscope
 cd netscope
 make install     # or: pip install -e ".[tui,dev]"
 make test        # pytest — fully offline, about 40 seconds
+make test-cov    # includes the TUI; 90% minimum statement coverage
 make lint        # ruff check + format check
 make typecheck   # mypy
 ```

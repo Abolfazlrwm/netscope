@@ -65,6 +65,43 @@ jobs:
       - name: Run tests
         run: pytest
 
+  distribution:
+    name: Install and exercise the built distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Build from source distribution and validate metadata
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Test a regular wheel install outside the checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/wheel-env"
+          source "$RUNNER_TEMP/wheel-env/bin/activate"
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          unset PYTHONPATH
+          export NETSCOPE_HOME="$RUNNER_TEMP/smoke-profile"
+          python -m pip check
+          netscope --version
+          netscope service add package-check example.invalid --checks dns
+          netscope service list --json > services.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          services = json.loads(Path("services.json").read_text())["services"]
+          assert [service["name"] for service in services] == ["package-check"]
+          PY
+
   typecheck:
     name: Type check (mypy)
     runs-on: ubuntu-latest

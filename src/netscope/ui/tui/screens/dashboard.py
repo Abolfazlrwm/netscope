@@ -176,8 +176,7 @@ class DashboardScreen(Screen):
 
     def action_round(self) -> None:
         shell = cast("NetScopeTUI", self.app)
-        shell.log_line("[dim]running round now…[/dim]")
-        shell.request_round()
+        shell.request_round(manual=True)
 
     # ------------------------------------------------------------------
     # Rendering helpers (UI thread only)

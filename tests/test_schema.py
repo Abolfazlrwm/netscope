@@ -523,11 +523,14 @@ def test_a_database_from_a_newer_release_is_refused_and_left_untouched(tmp_path)
     raw.commit()
     raw.close()
 
+    original = path.read_bytes()
     with pytest.raises(IncompatibleSchemaError) as caught:
         create_connection(path)
     assert caught.value.found == 99 and caught.value.supported == SCHEMA_VERSION
     assert "upgrade netscope" in str(caught.value)
 
+    # Enabling WAL is itself a persistent change, even without any DDL.
+    assert path.read_bytes() == original
     check = sqlite3.connect(path)
     assert check.execute("PRAGMA user_version").fetchone()[0] == 99
     tables = check.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()

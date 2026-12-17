@@ -76,6 +76,11 @@ class RoundDone(Message):
     diagnosis: Diagnosis | None = None
 
 
+@dataclass
+class RoundFailed(Message):
+    detail: str
+
+
 class NetScopeTUI(App):
     """The NetScope shell: six screens, one shared round pipeline."""
 
@@ -113,6 +118,7 @@ class NetScopeTUI(App):
         self._gateway: str | None = None
         self._score_history: list[float] = []
         self._round_count = 0
+        self._round_pending = False
         self._session = MonitorSession()
         self._dashboard: DashboardScreen | None = None
         self._latest: tuple[list[RawMeasurement], ExperienceEvent, Diagnosis | None] | None = None
@@ -237,26 +243,40 @@ class NetScopeTUI(App):
     # Round execution (background worker -> RoundDone message)
     # ------------------------------------------------------------------
 
-    def request_round(self) -> None:
-        """Schedule one measurement round on a background worker."""
-        self._run_round_worker()
+    def request_round(self, *, manual: bool = False) -> None:
+        """Run at most one round; missed ticks are skipped, never queued.
 
-    @work(thread=True, exclusive=True, group="round")
+        Only the UI thread owns this flag. Cancelling a Textual worker does
+        not stop a synchronous probe or undo a database write in progress.
+        """
+        if self._round_pending:
+            if manual:
+                self.notify("A measurement round is already running.")
+            return
+        self._round_pending = True
+        self._run_round_worker()
+        if manual:
+            self.log_line("[dim]running round now…[/dim]")
+
+    @work(thread=True, group="round")
     def _run_round_worker(self) -> None:
-        container = self.container
-        config = self.config
         # The default round also logs what it measured (v0.24): before,
         # dashboard rounds were learned into the baseline but never
         # recorded, so `history`, `report` and `drift` could not see them.
         round_fn: RoundFn = self._round_fn or run_and_record_round
         try:
-            measurements, experience, diagnosis = round_fn(container, config, self._gateway)
+            measurements, experience, diagnosis = round_fn(self.container, self.config, self._gateway)
         except Exception as exc:  # noqa: BLE001 -- a failed round is reported, never fatal
-            self.call_from_thread(self.log_line, f"[red]round failed: {escape(str(exc))}[/red]")
+            self.post_message(RoundFailed(str(exc)))
             return
         self.post_message(RoundDone(measurements=measurements, experience=experience, diagnosis=diagnosis))
 
+    def on_round_failed(self, message: RoundFailed) -> None:
+        self._round_pending = False
+        self.log_line(f"[red]round failed: {escape(message.detail)}[/red]")
+
     def on_round_done(self, message: RoundDone) -> None:
+        self._round_pending = False
         assert message.experience is not None
         self._round_count += 1
         self._score_history.append(message.experience.score)
